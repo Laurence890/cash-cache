@@ -1,4 +1,5 @@
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
+import calendar
 from dbm import error
 import os
 import uuid
@@ -15,8 +16,6 @@ from argon2.exceptions import VerifyMismatchError
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
-import resend
-
 import plaid
 from plaid.model.link_token_create_request import LinkTokenCreateRequest
 from plaid.model.link_token_create_request_user import LinkTokenCreateRequest_User
@@ -24,10 +23,20 @@ from plaid.model.products import Products
 from plaid.model.country_code import CountryCode
 from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
 
+from dotenv import load_dotenv
+from supabase import create_client
+
 # Import database tools and models from the other files
 from extensions import db, ph, plaid_client
-from models import User, UserProfile
+from models import User, UserProfile, BudgetGoal
 
+
+load_dotenv()
+
+supabase_url = os.environ["SUPABASE_URL"]
+supabase_key = os.environ["SUPABASE_KEY"]
+
+supabase = create_client(supabase_url, supabase_key)
 
 app = Flask(__name__)
 app.secret_key = "temporary-development-secret-change-me"
@@ -129,7 +138,7 @@ subscriptions_data = [
 
 @app.before_request
 def require_login():
-    protected_pages = ["home", "subscriptions", "budgeting"]
+    protected_pages = ["home", "subscriptions", "budgeting", "reminders", "social"]
 
     if request.endpoint in protected_pages:
         if not session.get("logged_in"):
@@ -297,7 +306,7 @@ def login():
         
     # If GET request, display the clean login screen
     return render_template('login.html', error=error)
-
+ 
 @app.route("/auth/verify-email-success/<int:user_id>", methods=["GET"])
 def verify_email_and_trigger_plaid(user_id):
 
@@ -488,38 +497,133 @@ budgets_data = [
     {"category": "Entertainment", "limit": 150, "spent": 90}
 ]
 
-@app.route("/budgeting", methods=["GET", "POST"])
+def cleanup_user_budget_goals(user_id, current_date=None):
+    """Deletes goals that were reached in a prior month."""
+    today = current_date or date.today()
+    goals = BudgetGoal.query.filter_by(user_id=user_id).all()
+    deleted = False
+    for goal in goals:
+        if goal.should_self_delete(today):
+            db.session.delete(goal)
+            deleted = True
+    if deleted:
+        db.session.commit()
+
+@app.route("/budgeting", methods=["GET"])
 def budgeting():
-    if request.method == "POST":
-        category = request.form.get("category", "").strip()
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
 
-        try:
-            limit = float(request.form.get("limit", ""))
-
-            if category and limit > 0:
-                budgets_data.append({
-                    "category": category,
-                    "limit": limit,
-                    "spent": 0
-                })
-        except ValueError:
-            pass
-
-        return redirect(url_for("budgeting"))
-
-    total_limit = sum(item["limit"] for item in budgets_data)
-    total_spent = sum(item["spent"] for item in budgets_data)
-
-    for item in budgets_data:
-        item["percentage"] = min(item["spent"] / item["limit"] * 100, 100)
+    cleanup_user_budget_goals(user_id)
+    goals = BudgetGoal.query.filter_by(user_id=user_id).order_by(BudgetGoal.target_date.asc()).all()
+    total_budgeted = sum(g.target_amount for g in goals)
+    total_saved = sum(g.current_amount for g in goals)
+    total_remaining = sum(g.remaining_amount for g in goals)
 
     return render_template(
         "budgeting.html",
-        budgets=budgets_data,
-        total_limit=total_limit,
-        total_spent=total_spent,
-        remaining=total_limit - total_spent
+        goals=goals,
+        goal_count=len(goals),
+        total_budgeted=total_budgeted,
+        total_saved=total_saved,
+        total_remaining=total_remaining
     )
+
+@app.route("/budgeting/goals/add", methods=["POST"])
+def add_budget_goal():
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
+
+    cleanup_user_budget_goals(user_id)
+
+     # Constraint 1: Maximum 10 custom budgets per user
+    current_count = BudgetGoal.query.filter_by(user_id=user_id).count()
+    if current_count >= 10:
+        flash("You have reached the limit of 10 custom budget goals. Please delete an existing goal first.", "error")
+        return redirect(url_for("budgeting"))
+
+    name = request.form.get("name", "").strip()
+    amount_raw = request.form.get("amount", "").strip()
+    target_date_raw = request.form.get("target_date", "").strip()
+
+    # Constraint 2: Name must not be empty
+    if not name:
+        flash("Please enter a valid goal name.", "error")
+        return redirect(url_for("budgeting"))
+
+    # Constraint 3: Must be a positive dollar amount
+    try:
+        amount = float(amount_raw)
+        if amount <= 0:
+            flash("Budget amount must be a positive dollar amount greater than $0.00.", "error")
+            return redirect(url_for("budgeting"))
+    except ValueError:
+        flash("Invalid dollar amount entered.", "error")
+        return redirect(url_for("budgeting"))
+
+     # Constraint 4: Valid future time-frame
+    try:
+        target_date = datetime.strptime(target_date_raw, "%Y-%m-%d").date()
+        if target_date <= date.today():
+            flash("Time-frame target date must be set in the future.", "error")
+            return redirect(url_for("budgeting"))
+    except (ValueError, TypeError):
+        flash("Please select a valid target date.", "error")
+        return redirect(url_for("budgeting"))
+
+    # Create goal linked only to the authenticated user
+    new_goal = BudgetGoal(
+        user_id=user_id,
+        name=name,
+        target_amount=amount,
+        start_date=date.today(),
+        target_date=target_date,
+        current_amount=0.0
+    )
+    db.session.add(new_goal)
+    db.session.commit()
+
+    flash(f"Budget goal '{name}' successfully created!", "success")
+    return redirect(url_for("budgeting"))
+
+@app.route("/budgeting/goals/delete/<int:goal_id>", methods=["POST"])
+def delete_budget_goal(goal_id):
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
+
+    # Constraint 5: User authorization check (cannot delete another user's goal)
+    goal = BudgetGoal.query.filter_by(id=goal_id, user_id=user_id).first()
+    if not goal:
+        flash("Budget goal not found or unauthorized.", "error")
+        return redirect(url_for("budgeting"))
+
+    db.session.delete(goal)
+    db.session.commit()
+    flash(f"Budget goal '{goal.name}' was deleted.", "success")
+    return redirect(url_for("budgeting"))
+
+@app.route("/budgeting/goals/update-progress/<int:goal_id>", methods=["POST"])
+def update_goal_progress(goal_id):
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
+
+    goal = BudgetGoal.query.filter_by(id=goal_id, user_id=user_id).first()
+    if not goal:
+        flash("Budget goal not found.", "error")
+        return redirect(url_for("budgeting"))
+    try:
+        saved_amount = float(request.form.get("current_amount", "0"))
+        goal.update_progress(saved_amount)
+        db.session.commit()
+        if goal.is_reached:
+            flash(f"🎉 Goal reached for '{goal.name}'! It will stay active until next month.", "success")
+    except ValueError:
+        flash("Invalid progress amount.", "error")
+    return redirect(url_for("budgeting"))
 
 @app.route("/budgeting/remove/<int:budget_index>", methods=["POST"])
 def remove_budget(budget_index):
@@ -527,6 +631,74 @@ def remove_budget(budget_index):
         budgets_data.pop(budget_index)
 
     return redirect(url_for("budgeting"))
+
+@app.route("/reminders")
+def reminders():
+    return render_template("reminders.html")
+
+
+@app.route("/social")
+def social():
+    friends = [
+        {"username": "Laurence", "points": 1250, "level": 6},
+        {"username": "Adam", "points": 980, "level": 5},
+        {"username": "Michael", "points": 875, "level": 3}
+    ]
+
+    current_user = {
+        "username": "cash",
+        "points": 1250,
+        "level": 4
+    }
+
+    leaderboard = friends + [current_user]
+    leaderboard.sort(key=lambda user: user["points"], reverse=True)
+
+    return render_template(
+        "social.html",
+        friends=friends,
+        current_user=current_user,
+        leaderboard=leaderboard
+    )
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    error = ""
+    success = ""
+
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        email = request.form.get("email", "").strip()
+        password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
+
+        if not username or not email or not password or not confirm_password:
+            error = "Please fill out all fields."
+
+        elif password != confirm_password:
+            error = "Passwords do not match."
+
+        elif len(password) < 6:
+            error = "Password must contain at least 6 characters."
+
+        else:
+            try:
+                response = supabase.auth.sign_up({
+                    "email": email,
+                    "password": password,
+                    "options": {
+                        "data": {
+                            "username": username
+                        }
+                    }
+                })
+
+                success = "Registration submitted! Please check your email for a confirmation link."
+
+            except Exception as e:
+                error = f"Registration failed: {str(e)}"
+
+    return render_template("register.html", error=error, success=success)
 
 @app.route("/logout")
 def logout():
