@@ -4,32 +4,44 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Ca$h Cache | Login</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+    <link rel="stylesheet" href="{{ asset('style.css') }}">
+    <script src="https://unpkg.com/lucide@latest"></script>
 </head>
 <body class="login-page">
-    <div class="login-card">
-        <h1>Ca$h Cache</h1>
-        <p>Welcome back! Log in to manage your finances.</p>
+    <main class="login-card">
+        <div class="login-hero">
+            <h1><img class="brand-logo brand-logo-lg" src="{{ asset('logo-lg.png') }}" alt="Ca$h Cache" width="1200" height="420"></h1>
+        </div>
+        <div class="login-body">
+
+        <h2>Welcome back</h2>
 
         {% if error %}
         <p class="login-error">{{ error }}</p>
         {% endif %}
 
         <form method="POST" action="{{ url_for('login') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <label for="username_or_email">Username or Email</label>
             <input type="text" id="username_or_email" name="username_or_email"
-                    placeholder="Enter your username or email" required>
+                    placeholder="Enter your username or email" autocomplete="username" required>
 
             <label for="password">Password</label>
             <input type="password" id="password" name="password"
-                   placeholder="Enter your password" required>
+                   placeholder="Enter your password" autocomplete="current-password" required>
 
             <button type="submit">Log In</button>
         </form>
-            <p class="register-footer">
-                Don't have an account?
-                <a href="{{ url_for('register') }}">Create Account</a>
-            </p>
-    </div>
+        <p class="register-footer">
+            Don't have an account?
+            <a href="{{ url_for('register') }}">Create Account</a>
+        </p>
+        </div>
+    </main>
+    <footer class="login-footer"><i data-lucide="shield-check"></i> Read-only bank access through Plaid. We never move your money.</footer>
+    <script>
+        lucide.createIcons();
+    </script>
 </body>
 </html>

@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+
+{% block title %}Bank Accounts | Ca$h Cache{% endblock %}
+
+{% macro money(v) %}${{ "{:,.2f}".format(v|float) }}{% endmacro %}
+
+{% block content %}
+<div class="page-head">
+    <h1>Bank Accounts</h1>
+    {% if bank.enabled %}
+    <div class="dash-actions">
+        <span class="bank-status" id="bank-status" role="status"></span>
+        <button type="button" class="bank-button" id="connect-bank">
+            <i data-lucide="landmark"></i> Connect a bank
+        </button>
+    </div>
+    {% endif %}
+</div>
+
+{% if not bank.enabled %}
+  <div class="bank-notice bank-error">{{ disabled_message }}</div>
+{% else %}
+  {% for error in bank.errors %}
+  <div class="bank-notice bank-error">
+      {{ error }}
+      {% if bank.accounts %}Showing your last saved data.{% endif %}
+  </div>
+  {% endfor %}
+{% endif %}
+
+{% if bank.accounts %}
+<div class="dash-summary">
+    <div class="summary-hero">
+        <span class="summary-label">Net Balance</span>
+        <strong class="summary-value">{% if summary.net < 0 %}-{% endif %}{{ money(summary.net|abs) }}</strong>
+        <div class="summary-split">
+            <span><i data-lucide="arrow-up-right"></i>Assets {{ money(summary.assets) }}</span>
+            <span><i data-lucide="arrow-down-right"></i>Debts {{ money(summary.debts) }}</span>
+        </div>
+    </div>
+    <div class="card">
+        <div class="card-icon remaining-icon"><i data-lucide="banknote"></i></div>
+        <h2>Cash</h2>
+        <p>{{ money(cash_total) }}</p>
+    </div>
+    <div class="card">
+        <div class="card-icon spent-icon"><i data-lucide="credit-card"></i></div>
+        <h2>Owed</h2>
+        <p>{{ money(summary.debts) }}</p>
+    </div>
+    <div class="card">
+        <div class="card-icon budget-icon"><i data-lucide="landmark"></i></div>
+        <h2>Accounts</h2>
+        <p>{{ bank.accounts|length }}</p>
+        <span class="card-sub">at {{ bank["items"]|length }} bank{{ "" if bank["items"]|length == 1 else "s" }}</span>
+    </div>
+</div>
+{% endif %}
+
+<div class="dash-grid">
+<div class="dash-main">
+    {% if bank.transactions %}
+    <div class="bank-item">
+        <div class="bank-item-header">
+            <h2>Transactions</h2>
+            <span class="bank-muted">{{ [bank.transactions|length, 100]|min }} most recent</span>
+        </div>
+        <table class="bank-table tx-table">
+            <thead><tr><th>Description</th><th>Category</th><th>Date</th><th class="num">Amount</th></tr></thead>
+            <tbody>
+            {% for t in bank.transactions[:100] %}
+            {% set amt = t.amount|float %}
+            <tr>
+                <td><span class="tx-merchant"><span class="tx-avatar" aria-hidden="true">{{ (t.merchant_name or t.name or "?")[:1]|upper }}</span>{{ t.merchant_name or t.name }}{% if t.pending %} <span class="tx-pending">(pending)</span>{% endif %}</span></td>
+                <td class="tx-category">{{ t.category|category_label }}</td>
+                <td class="tx-date">{{ t.date|nice_date }}</td>
+                <td class="num {% if amt < 0 %}bank-income{% endif %}">{% if amt < 0 %}+{{ money(-amt) }}{% else %}-{{ money(amt) }}{% endif %}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% elif bank.enabled %}
+    <div class="bank-item">
+        <h2>Transactions</h2>
+        <p class="bank-empty">No bank connected yet.</p>
+    </div>
+    {% endif %}
+</div>
+
+<aside class="dash-rail">
+    {% for item in bank["items"] %}
+    <div class="bank-item">
+        <div class="bank-item-header">
+            <h2>{{ item.institution_name or "Linked bank" }}</h2>
+            {% if item.item_id in bank.relink %}
+            <button type="button" class="bank-button bank-relink" data-item-id="{{ item.item_id }}">Reconnect</button>
+            {% endif %}
+        </div>
+
+        {% for account in bank.accounts if account.item_id == item.item_id %}
+        <div class="bank-account-row">
+            <div>
+                <strong>{{ account.name }}</strong>
+                <span class="bank-muted"><span class="acct-type">{{ account.subtype or account.type }}</span>{% if account.mask %} · •••• {{ account.mask }}{% endif %}</span>
+            </div>
+            <div class="bank-balance">
+                {% if account.balance_current is not none %}{{ money(account.balance_current) }}{% else %}—{% endif %}
+                <span class="bank-muted">Updated {% if account.last_updated %}<time datetime="{{ account.last_updated }}">{{ account.last_updated|nice_date }}</time>{% else %}—{% endif %}</span>
+            </div>
+        </div>
+        {% endfor %}
+
+        <form method="POST" action="{{ url_for('plaid_disconnect') }}" class="bank-disconnect">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="item_id" value="{{ item.item_id }}">
+            <label>
+                <input type="checkbox" name="confirm" value="yes" required>
+                Stop retrieving this bank's activity and delete its saved data
+            </label>
+            <button type="submit" class="remove-subscription-button">Disconnect</button>
+        </form>
+    </div>
+    {% endfor %}
+</aside>
+</div>
+
+{% if bank.enabled %}
+<script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+<script>
+(function () {
+    const status = document.getElementById("bank-status");
+
+    async function post(url, body) {
+        const response = await fetch(url, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content
+            },
+            body: JSON.stringify(body || {})
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Something went wrong.");
+        return data;
+    }
+
+    async function openLink(itemId) {
+        status.textContent = "Opening Plaid…";
+        try {
+            const {link_token} = await post("/plaid/link_token", itemId ? {item_id: itemId} : {});
+            const handler = Plaid.create({
+                token: link_token,
+                onSuccess: async (publicToken, metadata) => {
+                    status.textContent = "Saving your bank connection…";
+                    try {
+                        if (!itemId) {
+                            await post("/plaid/exchange_token", {
+                                public_token: publicToken,
+                                institution: metadata.institution || {}
+                            });
+                        }
+                        window.location.reload();
+                    } catch (err) { status.textContent = err.message; }
+                },
+                onExit: () => { status.textContent = ""; }
+            });
+            handler.open();
+        } catch (err) {
+            status.textContent = err.message;
+        }
+    }
+
+    const connect = document.getElementById("connect-bank");
+    if (connect) connect.addEventListener("click", () => openLink(null));
+    document.querySelectorAll(".bank-relink").forEach(button =>
+        button.addEventListener("click", () => openLink(button.dataset.itemId)));
+})();
+</script>
+{% endif %}
+{% endblock %}

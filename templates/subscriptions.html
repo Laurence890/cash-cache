@@ -1,52 +1,142 @@
 {% extends "base.html" %}
 
-{% block title %}My Subscriptions | Ca$h Cache{% endblock %}
+{% block title %}Recurring Bills | Ca$h Cache{% endblock %}
+
+{% macro money(v) %}${{ "{:,.2f}".format(v|float) }}{% endmacro %}
 
 {% block content %}
-<h1>My Subscriptions</h1>
-<p>Manage all your recurring expenses in one place.</p>
-
-<div class="subscription-summary">
-    <h2>Monthly Total</h2>
-    <p>${{ "%.2f"|format(total_cost) }}</p>
+<div class="page-head">
+    <h1>Recurring Bills</h1>
+    <div class="dash-actions">
+        <a class="dash-action" href="{{ url_for('reminders') }}" title="Calendar"><i data-lucide="calendar-days"></i><span>Calendar</span></a>
+    </div>
 </div>
 
-<div class="subscription-list">
-    {% for subscription in subscriptions %}
-    <div class="subscription-card {{ subscription.color }}">
-        <div>
-            <h2>{{ subscription.name }}</h2>
-            <p>{{ subscription.billing_date }}</p>
-        </div>
-        <strong>${{ "%.2f"|format(subscription.cost) }}/month</strong>
+{% set upcoming = subscriptions|sort(attribute="due_date") %}
+{% set biggest = groups|sort(attribute="total", reverse=True) %}
+<div class="dash-summary">
+    <div class="summary-hero">
+        <span class="summary-label">Monthly Total</span>
+        <strong class="summary-value">{{ money(total_cost) }}</strong>
+        <span class="summary-sub">{{ money(total_cost * 12) }} per year</span>
+    </div>
+    <div class="card">
+        <div class="card-icon budget-icon"><i data-lucide="receipt"></i></div>
+        <h2>Active Bills</h2>
+        <p>{{ subscriptions|length }}</p>
+        {% if groups %}<span class="card-sub">{{ groups|length }} type{{ "" if groups|length == 1 else "s" }}</span>{% endif %}
+    </div>
+    <div class="card">
+        <div class="card-icon spent-icon"><i data-lucide="calendar-clock"></i></div>
+        <h2>Next Due</h2>
+        {% if upcoming %}<p>{{ upcoming[0].due_date|nice_date }}</p><span class="card-sub">{{ upcoming[0].name }}</span>{% else %}<p>—</p>{% endif %}
+    </div>
+    <div class="card">
+        <div class="card-icon remaining-icon"><i data-lucide="pie-chart"></i></div>
+        <h2>Biggest Type</h2>
+        {% if biggest %}<p>{{ money(biggest[0].total) }}</p><span class="card-sub">{{ biggest[0].label }}</span>{% else %}<p>—</p>{% endif %}
+    </div>
+</div>
 
-        <form method="POST"
-              action="{{ url_for('remove_subscription', subscription_index=loop.index0) }}"
-              onsubmit="return confirm('Are you sure you want to remove this subscription?');">
-            <button type="submit" class="remove-subscription-button">
-                Remove
-            </button>
+<div class="dash-grid">
+<div class="dash-main">
+    <div class="graph-card">
+        <div class="bank-item-header"><h2>Your Bills</h2></div>
+
+        {% if groups %}
+        <nav class="bill-filters" aria-label="Filter by bill type">
+            <a class="bill-filter{% if not selected %} active{% endif %}" href="{{ url_for('subscriptions') }}"
+               {% if not selected %}aria-current="page"{% endif %}>All <span>{{ subscriptions|length }}</span></a>
+            {% for g in groups %}
+            <a class="bill-filter{% if selected == g.key %} active{% endif %}" href="{{ url_for('subscriptions', type=g.key) }}"
+               {% if selected == g.key %}aria-current="page"{% endif %}><i data-lucide="{{ g.icon }}"></i>{{ g.label }} <span>{{ g.bills|length }}</span></a>
+            {% endfor %}
+        </nav>
+        {% endif %}
+
+        {% for g in shown_groups %}
+        <section class="bill-group" aria-labelledby="group-{{ g.key }}">
+            <div class="bill-group-head">
+                <h3 id="group-{{ g.key }}"><span class="bill-type-icon type-{{ g.key }}"><i data-lucide="{{ g.icon }}"></i></span>{{ g.label }}</h3>
+                <span class="bill-group-total">{{ money(g.total) }}/month</span>
+            </div>
+            {% for subscription in g.bills %}
+            <div class="sub-row">
+                <span class="tx-avatar sub-avatar" aria-hidden="true">{{ subscription.name[:1]|upper }}</span>
+                <div class="sub-info">
+                    <h3>{{ subscription.name }}</h3>
+                    <span class="bank-muted">Due {{ subscription.due_date|nice_date }}</span>
+                </div>
+                <strong class="sub-cost">{{ money(subscription.cost) }}/month</strong>
+                <div class="sub-actions">
+                    <form method="POST" action="{{ url_for('mark_bill_paid', sub_id=subscription.id) }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="add-subscription-button"><i data-lucide="check"></i>Mark Paid</button>
+                    </form>
+                    <form method="POST"
+                          action="{{ url_for('remove_subscription', subscription_index=subscription.index) }}"
+                          onsubmit='return confirm({{ ("Remove " ~ subscription.name ~ "?")|tojson }});'>
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="remove-subscription-button">Remove</button>
+                    </form>
+                </div>
+            </div>
+            {% endfor %}
+        </section>
+        {% else %}
+        <p class="bank-empty">You have no recurring bills yet.</p>
+        {% endfor %}
+    </div>
+</div>
+
+<aside class="dash-rail">
+    <div class="add-subscription-card">
+        <h2>Add a Bill</h2>
+        {% if error %}
+        <p class="error-message" role="alert">{{ error }}</p>
+        {% endif %}
+
+        <form method="POST" action="{{ url_for('subscriptions', type=selected or None) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="category">Type</label>
+            {% set chosen = form.category or selected or "utilities" %}
+            <select id="category" name="category" required>
+                {% for key, (label, icon) in categories.items() %}
+                <option value="{{ key }}"{% if key == chosen %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+
+            <label for="name">Name</label>
+            <input type="text" id="name" name="name" placeholder="e.g. Electric, Rent, Netflix" value="{{ form.name }}" required>
+
+            <label for="cost">Monthly Cost ($)</label>
+            <input type="number" id="cost" name="cost" min="0.01" step="0.01" placeholder="85.00" value="{{ form.cost }}" required>
+
+            <label for="billing_date">Next Due Date</label>
+            <input type="date" id="billing_date" name="billing_date" value="{{ form.billing_date }}" required>
+
+            <button type="submit" class="add-subscription-button">Add Bill</button>
         </form>
     </div>
-    {% else %}
-    <p>You have no subscriptions yet.</p>
-    {% endfor %}
-</div>
 
-<div class="add-subscription-card">
-    <h2>Add a Subscription</h2>
-
-    <form method="POST" action="{{ url_for('subscriptions') }}">
-        <label for="name">Subscription Name</label>
-        <input type="text" id="name" name="name" placeholder="e.g. Netflix" required>
-
-        <label for="cost">Monthly Cost ($)</label>
-        <input type="number" id="cost" name="cost" min="0.01" step="0.01" placeholder="15.49" required>
-
-        <label for="billing_date">Renewal Date</label>
-        <input type="date" id="billing_date" name="billing_date" required>
-
-        <button type="submit" class="add-subscription-button">Add Subscription</button>
-    </form>
+    {% if groups %}
+    <div class="graph-card bill-breakdown">
+        <h2>By Type</h2>
+        {% for g in biggest %}
+        <div class="bill-share">
+            <div class="bill-share-head">
+                <span><span class="bill-type-icon type-{{ g.key }}"><i data-lucide="{{ g.icon }}"></i></span>{{ g.label }}</span>
+                <strong>{{ money(g.total) }}</strong>
+            </div>
+            {% set pct = (g.total / total_cost * 100) if total_cost else 0 %}
+            <div class="meter" role="img" aria-label="{{ g.label }}: {{ '%.0f'|format(pct) }}% of monthly bills">
+                <span style="width: {{ '%.1f'|format(pct) }}%"></span>
+            </div>
+            <span class="card-sub">{{ '%.0f'|format(pct) }}% of monthly bills</span>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+</aside>
 </div>
 {% endblock %}

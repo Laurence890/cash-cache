@@ -1,71 +1,145 @@
 {% extends "base.html" %}
 
+{% block title %}My Budget | Ca$h Cache{% endblock %}
+
+{% macro money(v) %}${{ "{:,.2f}".format(v|float) }}{% endmacro %}
+
 {% block content %}
-<h1>My Budget</h1>
-<p>Plan your spending and keep track of your money.</p>
+<div class="page-head">
+    <h1>My Budget</h1>
+</div>
 
-<div class="budget-summary">
-    <div class="budget-card">
+{% set used = (total_spent / total_limit * 100) if total_limit else 0 %}
+<div class="dash-summary">
+    <div class="summary-hero">
+        <span class="summary-label">Remaining</span>
+        <strong class="summary-value">{% if remaining < 0 %}-{% endif %}{{ money(remaining|abs) }}</strong>
+        <span class="summary-sub">{{ "%.0f"|format(used) }}% of your budget used</span>
+    </div>
+
+    <div class="card">
+        <div class="card-icon budget-icon"><i data-lucide="wallet"></i></div>
         <h2>Total Budgeted</h2>
-        <p>${{ "%.2f"|format(total_limit) }}</p>
+        <p>${{ "{:,.2f}".format(total_limit) }}</p>
     </div>
 
-    <div class="budget-card">
+    <div class="card">
+        <div class="card-icon spent-icon"><i data-lucide="credit-card"></i></div>
         <h2>Total Spent</h2>
-        <p>${{ "%.2f"|format(total_spent) }}</p>
+        <p>${{ "{:,.2f}".format(total_spent) }}</p>
     </div>
 
-    <div class="budget-card">
-        <h2>Remaining</h2>
-        <p>${{ "%.2f"|format(remaining) }}</p>
+    <div class="card">
+        <div class="card-icon remaining-icon"><i data-lucide="piggy-bank"></i></div>
+        <h2>Savings Goals</h2>
+        <p>{{ goals|length }}</p>
+        <span class="card-sub">{{ goals|selectattr("completed_on")|list|length }} completed</span>
     </div>
 </div>
 
-<div class="budget-form-card">
-    <h2>Add a Budget Category</h2>
+<div class="dash-grid">
+<div class="dash-main">
+    <h2>Spending Categories</h2>
+    <div class="budget-categories">
+        {% for budget in budgets %}
+        <div class="budget-category-card">
+            <h3>{{ budget.category }}</h3>
 
-    <form method="POST" action="{{ url_for('budgeting') }}">
-        <label for="category">Category Name</label>
-        <input type="text" id="category" name="category"
-               placeholder="e.g. Shopping" required>
+            <p>Spent: ${{ "%.2f"|format(budget.spent) }}</p>
+            <p>Budget: ${{ "%.2f"|format(budget.limit) }}</p>
+            {% set left = budget.limit - budget.spent %}<p>{% if left < 0 %}<span class="over-text">Over by ${{ "%.2f"|format(-left) }}</span>{% else %}Remaining: ${{ "%.2f"|format(left) }}{% endif %}</p>
 
-        <label for="limit">Spending Limit ($)</label>
-        <input type="number" id="limit" name="limit"
-               min="0.01" step="0.01" placeholder="e.g. 100" required>
-
-        <button type="submit" class="budget-button">Add Category</button>
-    </form>
-</div>
-
-<h2>Spending Categories</h2>
-
-<div class="budget-categories">
-    {% for budget in budgets %}
-    <div class="budget-category-card">
-        <h3>{{ budget.category }}</h3>
-
-        <p>Spent: ${{ "%.2f"|format(budget.spent) }}</p>
-        <p>Budget: ${{ "%.2f"|format(budget.limit) }}</p>
-        <p>Remaining: ${{ "%.2f"|format(budget.limit - budget.spent) }}</p>
-
-        <div class="budget-progress">
-            <div class="budget-progress-fill"
-                 style='width: {{ budget.percentage }}%;'>
+            <div class="budget-progress">
+                <div class="budget-progress-fill {% if budget.percentage >= 100 %}meter-over{% elif budget.percentage >= 80 %}meter-warn{% endif %}"
+                     style='width: {{ budget.percentage }}%;'>
+                </div>
             </div>
+
+            <p>{{ "%.0f"|format(budget.percentage) }}% used</p>
+
+            <form method="POST"
+                  action="{{ url_for('remove_budget', budget_index=loop.index0) }}"
+                  onsubmit="return confirm('Are you sure you want to remove this category?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="remove-budget-button">
+                    Remove Category
+                </button>
+            </form>
         </div>
+        {% else %}
+        <p>No budget categories yet.</p>
+        {% endfor %}
+    </div>
 
-        <p>{{ "%.0f"|format(budget.percentage) }}% used</p>
+    <h2>Savings Goals</h2>
+    <div class="budget-categories">
+        {% for goal in goals %}
+        <div class="budget-category-card">
+            <h3>{{ goal.name }}{% if goal.completed_on %} ✅{% endif %}</h3>
+            <p>Saved: ${{ "%.2f"|format(goal.saved) }} of ${{ "%.2f"|format(goal.target) }}</p>
+            {% if goal.deadline %}<p>Target date: {{ goal.deadline }}{% if not goal.completed_on and goal.deadline < today %} <span class="bank-muted">(passed)</span>{% endif %}</p>{% endif %}
 
-        <form method="POST"
-              action="{{ url_for('remove_budget', budget_index=loop.index0) }}"
-              onsubmit="return confirm('Are you sure you want to remove this category?');">
-            <button type="submit" class="remove-budget-button">
-                Remove Category
-            </button>
+            <div class="budget-progress">
+                <div class="budget-progress-fill" style='width: {{ [goal.saved / goal.target * 100, 100]|min }}%;'></div>
+            </div>
+
+            {% if goal.completed_on %}
+            <p>Completed {{ goal.completed_on }}</p>
+            {% else %}
+            <form method="POST" action="{{ url_for('add_to_goal', goal_id=goal.id) }}" class="goal-add-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label for="goal-amount-{{ goal.id }}">Add savings ($)</label>
+                <input type="number" id="goal-amount-{{ goal.id }}" name="amount" min="0.01" step="0.01" required>
+                <button type="submit" class="budget-button">Add</button>
+            </form>
+            {% endif %}
+
+            <form method="POST" action="{{ url_for('delete_goal', goal_id=goal.id) }}" class="bank-disconnect">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label><input type="checkbox" name="confirm" value="yes" required> Delete this goal</label>
+                <button type="submit" class="remove-budget-button">Delete Goal</button>
+            </form>
+        </div>
+        {% else %}
+        <p>No savings goals yet.</p>
+        {% endfor %}
+    </div>
+</div>
+
+<aside class="dash-rail">
+    <div class="budget-form-card">
+        <h2>Add a Budget Category</h2>
+
+        <form method="POST" action="{{ url_for('budgeting') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="category">Category Name</label>
+            <input type="text" id="category" name="category"
+                   placeholder="e.g. Shopping" required>
+
+            <label for="limit">Spending Limit ($)</label>
+            <input type="number" id="limit" name="limit"
+                   min="0.01" step="0.01" placeholder="e.g. 100" required>
+
+            <button type="submit" class="budget-button">Add Category</button>
         </form>
     </div>
-    {% else %}
-    <p>No budget categories yet. Add one above to get started.</p>
-    {% endfor %}
+
+    <div class="budget-form-card">
+        <h2>Add a Savings Goal</h2>
+        <form method="POST" action="{{ url_for('add_goal') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="goal-name">Goal Name</label>
+            <input type="text" id="goal-name" name="name" maxlength="60" placeholder="e.g. Emergency fund" required>
+
+            <label for="goal-target">Target Amount ($)</label>
+            <input type="number" id="goal-target" name="target" min="0.01" step="0.01" placeholder="e.g. 500" required>
+
+            <label for="goal-deadline">Target Date (optional)</label>
+            <input type="date" id="goal-deadline" name="deadline" min="{{ today }}">
+
+            <button type="submit" class="budget-button">Add Goal</button>
+        </form>
+    </div>
+</aside>
 </div>
 {% endblock %}

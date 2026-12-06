@@ -3,91 +3,156 @@
 {% block title %}Social - Ca$h Cache{% endblock %}
 
 {% block content %}
+<div class="page-head">
+    <h1>Social</h1>
+</div>
 
-<h1>Social</h1>
-<p>Connect with friends and earn points through healthy financial habits.</p>
-
-<div class="social-summary">
-    <div class="social-card">
-        <h2>Your Profile</h2>
-        <h3>{{ current_user.username }}</h3>
-        <p>{{ current_user.points }} Points</p>
-        <strong>Level {{ current_user.level }}</strong>
+{% set into_level = current_user.points % 250 %}
+<div class="dash-summary">
+    <div class="summary-hero social-hero">
+        <span class="summary-label">Your Profile · {{ current_user.username }}</span>
+        <strong class="summary-value">{{ "{:,}".format(current_user.points) }} Points</strong>
+        <span class="summary-sub">Level {{ current_user.level }} · {{ 250 - into_level }} points to level {{ current_user.level + 1 }}</span>
+        <div class="meter hero-meter" role="img" aria-label="{{ (into_level / 250 * 100)|round|int }}% of the way to the next level"><span style="width: {{ '%.1f'|format(into_level / 250 * 100) }}%"></span></div>
     </div>
 
-    <div class="social-card">
+    <div class="card social-card">
+        <div class="card-icon budget-icon"><i data-lucide="users"></i></div>
         <h2>Your Friends</h2>
         <p>{{ friends|length }}</p>
-        <strong>Friends Added</strong>
+        <span class="card-sub">{{ incoming|length }} pending request{{ "" if incoming|length == 1 else "s" }}</span>
     </div>
 
-    <div class="social-card">
+    <div class="card social-card">
+        <div class="card-icon spent-icon"><i data-lucide="trophy"></i></div>
         <h2>Your Ranking</h2>
+        <p>#{{ current_user.rank }}</p>
+        <span class="card-sub">of {{ leaderboard|length }}</span>
+    </div>
+
+    <div class="card social-card">
+        <div class="card-icon remaining-icon"><i data-lucide="sparkles"></i></div>
+        <h2>Points This Month</h2>
+        <p>{{ month_points }}</p>
+    </div>
+</div>
+
+<div class="dash-grid">
+<div class="dash-main">
+    <div class="leaderboard-card">
+        <h2>Friends Leaderboard</h2>
+
         {% for user in leaderboard %}
-            {% if user.username == current_user.username %}
-                <p>#{{ loop.index }}</p>
+        <div class="leaderboard-row">
+            {% if user.rank <= 3 %}
+            <span class="rank-badge"><img src="{{ url_for('static', filename='rank-%d.png' % user.rank) }}" alt="#{{ user.rank }}" title="Rank {{ user.rank }}" width="36" height="36"></span>
+            {% else %}
+            <span class="rank-number">#{{ user.rank }}</span>
             {% endif %}
-        {% endfor %}
-        <strong>Leaderboard Position</strong>
-    </div>
-</div>
-
-<div class="leaderboard-card">
-    <h2>Friends Leaderboard</h2>
-    <p>See how you compare with your friends.</p>
-
-    {% for user in leaderboard %}
-    <div class="leaderboard-row">
-        <span>#{{ loop.index }}</span>
-        <span>
-            {{ user.username }}
-            {% if user.username == current_user.username %}
-                (You)
-            {% endif %}
-        </span>
-        <strong>{{ user.points }} Points</strong>
-    </div>
-    {% endfor %}
-</div>
-
-<div class="social-friends-card">
-    <h2>Your Friends</h2>
-    <p>View the friends connected to your account.</p>
-
-    {% for friend in friends %}
-    <div class="social-friend-row">
-        <div>
-            <h3>{{ friend.username }}</h3>
-            <p>Level {{ friend.level }}</p>
+            <span>{{ user.username }}{% if user.is_you %}<span class="you-tag">You</span>{% endif %}</span>
+            <strong>{{ user.points }} Points</strong>
         </div>
-        <strong>{{ friend.points }} Points</strong>
+        {% endfor %}
     </div>
-    {% endfor %}
+
+    <div class="social-points-card">
+        <h2>How to Earn Points</h2>
+        <p class="bank-muted">Every 250 points is a new level.</p>
+
+        <div class="social-points-row">
+            <span>{{ rules.goal.label }} <small class="bank-muted">1 per month</small></span>
+            <strong>+{{ rules.goal.points }} Points</strong>
+        </div>
+
+        <div class="social-points-row">
+            <span>{{ rules.budget.label }}</span>
+            <strong>+{{ rules.budget.points }} Points</strong>
+        </div>
+
+        <div class="social-points-row">
+            <span>{{ rules.streak.label }}</span>
+            <strong>+{{ rules.streak.points }} Points</strong>
+        </div>
+
+        <div class="social-points-row">
+            <span>{{ rules.bill.label }} <small class="bank-muted">up to 4 per month</small></span>
+            <strong>+{{ rules.bill.points }} Points</strong>
+        </div>
+
+        {% if awards %}
+        <h3>Your Recent Points</h3>
+        {% for a in awards %}
+        <div class="social-points-row">
+            <span>{{ a.label }} <small class="bank-muted">{{ a.awarded_on }}</small></span>
+            <strong>+{{ a.points }}</strong>
+        </div>
+        {% endfor %}
+        {% endif %}
+    </div>
 </div>
 
-<div class="social-points-card">
-    <h2>How to Earn Points</h2>
-    <p>Complete financial goals to increase your leaderboard ranking.</p>
+<aside class="dash-rail">
+    <div class="social-friends-card">
+        <h2>Your Friends</h2>
 
-    <div class="social-points-row">
-        <span>Complete a Savings Goal</span>
-        <strong>+200 Points</strong>
-    </div>
+        <form method="POST" action="{{ url_for('add_friend') }}" class="social-add-friend">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="friend-username">Username</label>
+            <input type="text" id="friend-username" name="username" maxlength="30" required placeholder="e.g. laurence">
+            <button type="submit" class="budget-button">Send Request</button>
+        </form>
 
-    <div class="social-points-row">
-        <span>Stay Within Your Monthly Budget</span>
-        <strong>+150 Points</strong>
-    </div>
+        {% if incoming %}
+        <h3>Friend Requests</h3>
+        {% for name in incoming %}
+        <div class="social-friend-row">
+            <div><h3>{{ name }}</h3><p>wants to be your friend</p></div>
+            <div class="social-actions">
+                <form method="POST" action="{{ url_for('accept_friend', username=name) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="budget-button">Accept</button>
+                </form>
+                <form method="POST" action="{{ url_for('remove_friend', username=name) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="remove-budget-button">Decline</button>
+                </form>
+            </div>
+        </div>
+        {% endfor %}
+        {% endif %}
 
-    <div class="social-points-row">
-        <span>Track Expenses for 7 Days</span>
-        <strong>+100 Points</strong>
-    </div>
+        {% if outgoing %}
+        <h3>Waiting for a Reply</h3>
+        {% for name in outgoing %}
+        <div class="social-friend-row">
+            <div><h3>{{ name }}</h3><p>request sent</p></div>
+            <form method="POST" action="{{ url_for('remove_friend', username=name) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="remove-budget-button">Cancel</button>
+            </form>
+        </div>
+        {% endfor %}
+        {% endif %}
 
-    <div class="social-points-row">
-        <span>Pay a Bill on Time</span>
-        <strong>+50 Points</strong>
+        {% for friend in friends %}
+        <div class="social-friend-row">
+            <div>
+                <h3>{{ friend.username }}</h3>
+                <p>Level {{ friend.level }}</p>
+            </div>
+            <div class="social-actions">
+                <strong>{{ friend.points }} Points</strong>
+                <form method="POST" action="{{ url_for('remove_friend', username=friend.username) }}"
+                      onsubmit="return confirm('Remove {{ friend.username }} from your friends?');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="remove-budget-button">Remove</button>
+                </form>
+            </div>
+        </div>
+        {% else %}
+        <p class="bank-muted">No friends yet.</p>
+        {% endfor %}
     </div>
+</aside>
 </div>
-
 {% endblock %}

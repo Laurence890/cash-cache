@@ -1,32 +1,69 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}Ca$h Cache{% endblock %}</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+    <link rel="stylesheet" href="{{ asset('style.css') }}">
     <script src="https://unpkg.com/lucide@latest"></script>
+    {% block head %}{% endblock %}
 </head>
-<body>
-    <nav class="site-nav">
-        <div class="nav-brand">
-    <i data-lucide="piggy-bank"></i>
-    <span>Ca$h Cache</span>
-</div>
+<body class="app-body">
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+        <nav class="site-nav" aria-label="Main">
+            <a class="nav-brand" href="{{ url_for('home') }}">
+                <img class="brand-logo" src="{{ asset('logo.png') }}" alt="Ca$h Cache" width="343" height="120">
+            </a>
 
-        <div class="nav-links">
-            <a href="{{ url_for('home') }}" class="nav-button {% if request.endpoint == 'home' %}active{% endif %}">Dashboard</a>
-            <a href="{{ url_for('subscriptions') }}" class="nav-button {% if request.endpoint == 'subscriptions' %}active{% endif %}">Subscriptions</a>
-            <a href="{{ url_for('budgeting') }}" class="nav-button {% if request.endpoint == 'budgeting' %}active{% endif %}">Budgeting</a>
-            <a href="{{ url_for('reminders') }}" class="nav-button {% if request.endpoint == 'reminders' %}active{% endif %}">Calendar</a>
-            <a href="{{ url_for('social') }}" class="nav-button {% if request.endpoint == 'social' %}active{% endif %}">Social</a>
-            <a href="{{ url_for('logout') }}" class="nav-button">Log Out</a>
-        </div>
-    </nav>
+            <div class="nav-links">
+                {% set nav = [
+                    ("home", "Dashboard", "layout-dashboard"),
+                    ("accounts", "Bank Accounts", "landmark"),
+                    ("subscriptions", "Recurring Bills", "receipt"),
+                    ("budgeting", "Budgeting", "wallet"),
+                    ("reminders", "Calendar", "calendar-days"),
+                    ("social", "Social", "trophy"),
+                ] %}
+                {% for endpoint, label, icon in nav %}
+                <a href="{{ url_for(endpoint) }}" title="{{ label }}" class="nav-button {% if request.endpoint == endpoint %}active{% endif %}"
+                   {% if request.endpoint == endpoint %}aria-current="page"{% endif %}>
+                    <i data-lucide="{{ icon }}"></i><span>{{ label }}</span>
+                </a>
+                {% endfor %}
+                {% if dev_tools %}{% include "devtools/_nav.html" %}{% endif %}
+            </div>
 
-    <main>
+            <div class="nav-user">
+                <span class="nav-avatar" aria-hidden="true">{{ (session.username or "?")[:1]|upper }}</span>
+                <span class="nav-username">{{ session.username }}</span>
+                <a href="{{ url_for('logout') }}" class="nav-logout"><i data-lucide="log-out"></i><span>Log Out</span></a>
+            </div>
+        </nav>
+    </header>
+
+    <main id="main" class="page">
+        {% with messages = get_flashed_messages() %}
+          {% if messages %}
+          <div class="flash-stack" role="status">
+            {% for message in messages %}
+            <div class="bank-notice">{{ message }}</div>
+            {% endfor %}
+          </div>
+          {% endif %}
+        {% endwith %}
+
         {% block content %}{% endblock %}
     </main>
+
+    <footer class="site-footer">
+        <span>Ca$h Cache</span>
+        <span>Read-only bank access through Plaid. We never move your money.</span>
+    </footer>
     <script>
-    lucide.createIcons();
-</script>
+        lucide.createIcons();
+    </script>
 </body>
 </html>
