@@ -20,6 +20,8 @@ import plaid_service as plaid
 import points
 import storage
 
+load_dotenv()
+
 # ---------------------------------------------------------------------------
 # Supabase Authentication
 # ---------------------------------------------------------------------------
@@ -38,7 +40,6 @@ def get_supabase_client():
         )
     )
 
-load_dotenv()
 
 app = Flask(__name__)
 
@@ -279,7 +280,7 @@ def authenticate(username_or_email, password):
         return None
 
     # Only accounts explicitly linked to Supabase can log in.
-    if not local_user.get("supabase_user_id"):
+    if not local_user.get("supabase_id"):
         return None
 
     client = get_supabase_client()
@@ -295,7 +296,7 @@ def authenticate(username_or_email, password):
 
     # Verify the authenticated identity matches the local account.
     if str(response.user.id) != str(
-        local_user["supabase_user_id"]
+        local_user["supabase_id"]
     ):
         app.logger.warning("Account identity mismatch")
         return None
@@ -784,7 +785,7 @@ def remove_friend(username):
 
 
 # ---------------------------------------------------------------------------
-# Registration (accounts live in the local database; replaces Supabase)
+# Registration (Accounts are created in Supabase, then linked to a local account. TC-04.0.x)
 # ---------------------------------------------------------------------------
 REGISTER_SUCCESS = "Account created! You can now log in."
 
@@ -810,20 +811,40 @@ def register():
 
         if not error:
             try:
-                storage.create_user(db, username, email, generate_password_hash(password))
+                client = get_supabase_client()
+                response = client.auth.sign_up({
+                    "email": email,
+                    "password": password,
+                    "options": {
+                        "data": {
+                            "username": username
+                        }
+                    }
+                })
+
+                if response.user is None:
+                    raise ValueError("Supabase did not return a user")
+
+                # Supabase owns credentials. The local row only links the
+                # Supabase identity to CashCache's user-specific data.
+                storage.create_supabase_user(
+                    db, username, email, str(response.user.id)
+                )
+
+                success = REGISTER_SUCCESS
+
             except storage.DuplicateUser as exc:
                 if exc.field == "email":
                     error = "Registration failed: an account with this email already exists."
                 else:
                     error = "That username is already taken."
-            except Exception as exc:
-                # TC-04.0.11: log the details, show the user a generic message.
-                app.logger.warning("Registration failed: %s", exc)
-                error = "Registration failed. Please try again later."
-            else:
-                success = REGISTER_SUCCESS
+            except Exception:
+                app.logger.warning("Supabase registration failed")
+
+                error = ("Register failed. Please try again later.")
 
     return render_template("register.html", error=error, success=success)
+
 
 
 def validate_registration(username, email, password, confirm_password):
