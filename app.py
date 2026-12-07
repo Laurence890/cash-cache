@@ -12,11 +12,31 @@ from collections import defaultdict, deque
 from datetime import date, timedelta
 from dotenv import load_dotenv
 from werkzeug.security import check_password_hash, generate_password_hash
+from supabase import create_client
+from supabase.client import ClientOptions
 
 import charts
 import plaid_service as plaid
 import points
 import storage
+
+# ---------------------------------------------------------------------------
+# Supabase Authentication
+# ---------------------------------------------------------------------------
+
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_KEY = os.environ["SUPABASE_KEY"]
+
+
+def get_supabase_client():
+    return create_client(
+        SUPABASE_URL,
+        SUPABASE_KEY,
+        options=ClientOptions(
+            persist_session=False,
+            auto_refresh_token=False
+        )
+    )
 
 load_dotenv()
 
@@ -244,32 +264,60 @@ def check_csrf():
     return render_template("csrf_error.html"), 400
 
 
+
 def authenticate(username_or_email, password):
-    """Return the username if the credentials are valid, otherwise None."""
+    """Authenticate with Supabase and resolve the local account."""
+
     if not username_or_email or not password:
         return None
 
     is_email = "@" in username_or_email
-    identifier = username_or_email.lower() if is_email else username_or_email  # TC-04.2.1
 
-    dev = get_dev_account()
-    if dev and identifier in (dev["username"], dev["email"]):
-        if check_password_hash(dev["password_hash"], password):
-            return dev["username"]
+    identifier = (
+        username_or_email.lower()
+        if is_email
+        else username_or_email
+    )
+
+    # Resolve the existing CashCache account.
+    local_user = storage.find_user_for_login(
+        db, identifier
+    )
+
+    if local_user is None:
         return None
 
-    # Accounts created through /register (TC-04.2.3), by username or email.
-    try:
-        user = storage.find_user_for_login(db, identifier)
-    except Exception:
-        app.logger.exception("User lookup failed during login")
+    # Only accounts explicitly linked to Supabase can log in.
+    if not local_user.get("supabase_user_id"):
         return None
-    if user is None:
-        check_password_hash(DUMMY_HASH, password)
+
+    client = get_supabase_client()
+
+    # Let Supabase verify the credentials.
+    response = client.auth.sign_in_with_password({
+        "email": local_user["email"],
+        "password": password
+    })
+
+    if response.user is None or response.session is None:
         return None
-    if check_password_hash(user["password_hash"], password):
-        return user["username"]
-    return None
+
+    # Verify the authenticated identity matches the local account.
+    if str(response.user.id) != str(
+        local_user["supabase_user_id"]
+    ):
+        app.logger.warning("Account identity mismatch")
+        return None
+
+    return {
+        "username": local_user["username"],
+        "user_id": str(response.user.id),
+        "email": response.user.email,
+        "access_token": response.session.access_token,
+        "refresh_token": response.session.refresh_token,
+        "expires_at": response.session.expires_at
+    }
+
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -291,8 +339,9 @@ def login():
         if username:
             login_limiter.reset(ip)
             session.clear()
+            session["username"] = supabase_user.id
+            session["username"] = verified_local_username
             session["logged_in"] = True
-            session["username"] = username
             return redirect(url_for("home"))
 
         error = "Invalid username/email or password."
