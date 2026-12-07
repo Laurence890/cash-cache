@@ -1,4 +1,4 @@
-"""Local database for Ca$h Cache (SQLite; replaces Supabase).
+"""Local database for Ca$h Cache (SQLite; Supabase handles authentication).
 
 One file (CASHCACHE_DB, default instance/cashcache.db) holds every user's data,
 so it survives restarts and crashes (SRS 12.4.2) and each row is tied to one
@@ -207,14 +207,14 @@ class Database:
 
 
 # ======================================================================
-# Users (replaces Supabase auth)
+# Users (Supabase owns authentication; this table stores the local profile link)
 # ======================================================================
 
 class DuplicateUser(Exception):
     def __init__(self, field):
         super().__init__(field)
         self.field = field  # "username" or "email"
-        
+
 def create_supabase_user(
     db, username, email, supabase_user_id
 ):
@@ -238,7 +238,7 @@ def create_supabase_user(
                 email,
                 password_hash,
                 created_at,
-                supabase_user_id
+                supabase_id
             )
             VALUES (?, ?, ?, ?, ?)
             """,
@@ -252,25 +252,32 @@ def create_supabase_user(
         )
 
     except sqlite3.IntegrityError as exc:
-        if "supabase_user_id" in str(exc):
-            raise DuplicateUser("supabase_user_id") from exc
+        if "supabase_id" in str(exc):
+            raise DuplicateUser("supabase_id") from exc
 
         raise DuplicateUser(
             "email" if "email" in str(exc) else "username"
         ) from exc
 
+def find_user_by_supabase_id(db, supabase_user_id):
+    return db.one(
+        "SELECT * FROM users WHERE supabase_id = ?",
+        (supabase_user_id,)
+    )
 
-def create_user(db, username, email, password_hash):
-    if username_taken(db, username):
-        raise DuplicateUser("username")
-    if db.one("SELECT 1 AS x FROM users WHERE email = ?", (email.lower(),)):
-        raise DuplicateUser("email")
-    try:
-        db.execute("INSERT INTO users (username, email, password_hash, created_at) "
-                   "VALUES (?, ?, ?, ?)", (username, email.lower(), password_hash, now_iso()))
-    except sqlite3.IntegrityError as exc:  # lost a race with another sign-up
-        raise DuplicateUser("email" if "email" in str(exc) else "username") from exc
+def link_supabase_user(db, username, supabase_user_id):
+    _, count = db.execute(
+        """
+        UPDATE users
+        SET supabase_id = ?,
+            password_hash = 'SUPABASE_AUTH'
+        WHERE username = ?
+        AND supabase_id IS NULL
+        """,
+        (supabase_user_id, username)
+    )
 
+    return count == 1
 
 def username_taken(db, username):
     return bool(db.one("SELECT 1 AS x FROM users WHERE lower(username) = lower(?)", (username,)))
