@@ -9,6 +9,12 @@
     <div>
         <span class="dash-date">{{ now.strftime("%A, %B") }} {{ now.day }}</span>
         <h1>Welcome back, {{ session.username }}</h1>
+
+        <!-- Temporary Supabase Authentication Test -->
+        <p>Username: {{ session.get("username") }}</p>
+        <p>Email: {{ session.get("email") }}</p>
+        <p>User ID: {{ session.get("user_id") }}</p>
+
     </div>
     <div class="dash-actions">
         <a class="dash-action" href="{{ url_for('accounts') }}" title="Bank accounts"><i data-lucide="landmark"></i><span>{% if bank and bank.accounts %}Accounts{% else %}Connect a bank{% endif %}</span></a>

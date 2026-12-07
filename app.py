@@ -70,9 +70,9 @@ def plaid_ready():
 
 
 def current_user_key():
-    """The logged-in user's username. Usernames are unique (case-insensitive),
-    so every row of user data is keyed by it."""
-    return session.get("username")
+    """Return the authenticated user's Supabase UUID."""
+
+    return session.get("user_id")
 
 
 def today():
@@ -219,7 +219,15 @@ PUBLIC_ENDPOINTS = {"login", "register", "logout", "static"}
 def require_login():
     if request.endpoint is None or request.endpoint in PUBLIC_ENDPOINTS:
         return None
-    if not session.get("logged_in") or not session.get("username"):
+
+    if not session.get("logged_in") or not session.get("user_id"):
+        session.clear()
+        return redirect(url_for("login"))
+
+    expires_at = session.get("expires_at")
+
+    if not expires_at or time.time() >= expires_at:
+        session.clear()
         return redirect(url_for("login"))
 
 
@@ -259,57 +267,85 @@ def check_csrf():
 
 
 def authenticate(username_or_email, password):
-    """Authenticate with Supabase and resolve the local account."""
+    """Authenticate using a username or email through Supabase Auth."""
 
     if not username_or_email or not password:
         return None
 
-    is_email = "@" in username_or_email
+    identifier = username_or_email.strip()
 
-    identifier = (
-        username_or_email.lower()
-        if is_email
-        else username_or_email
-    )
+    try:
+        profile = None
 
-    # Resolve the existing CashCache account.
-    local_user = storage.find_user_for_login(
-        db, identifier
-    )
+        # If the user entered an email
+        if "@" in identifier:
+            email = identifier.lower()
 
-    if local_user is None:
+            if not EMAIL_PATTERN.match(email):
+                return None
+
+        # If the user entered a username
+        else:
+            profile = storage.find_postgres_user_by_username(
+                postgres_db,
+                identifier
+            )
+
+            if profile is None:
+                return None
+
+            email = profile["email"]
+
+        # Authenticate through Supabase Auth
+        client = get_supabase_client()
+
+        response = client.auth.sign_in_with_password({
+            "email": email,
+            "password": password
+        })
+
+        if response.user is None or response.session is None:
+            return None
+
+        user = response.user
+
+        # Verify that the authenticated UUID matches the profile
+        if profile is not None:
+            if str(profile["id"]) != str(user.id):
+                return None
+
+        # Retrieve the username from the profiles table
+        verified_profile = postgres_db.one(
+            """
+            SELECT username
+            FROM public.profiles
+            WHERE id = %s
+            """,
+            (str(user.id),)
+        )
+
+        metadata = user.user_metadata or {}
+
+        username = (
+            verified_profile["username"]
+            if verified_profile
+            else metadata.get("username") or user.email
+        )
+
+        return {
+            "username": username,
+            "user_id": str(user.id),
+            "email": user.email,
+            "expires_at": response.session.expires_at
+        }
+
+    except Exception as exc:
+        app.logger.warning(
+            "Authentication failed: %s",
+            type(exc).__name__
+        )
+
         return None
-
-    # Only accounts explicitly linked to Supabase can log in.
-    if not local_user.get("supabase_user_id"):
-        return None
-
-    client = get_supabase_client()
-
-    # Let Supabase verify the credentials.
-    response = client.auth.sign_in_with_password({
-        "email": local_user["email"],
-        "password": password
-    })
-
-    if response.user is None or response.session is None:
-        return None
-
-    # Verify the authenticated identity matches the local account.
-    if str(response.user.id) != str(
-        local_user["supabase_user_id"]
-    ):
-        app.logger.warning("Account identity mismatch")
-        return None
-
-    return {
-        "username": local_user["username"],
-        "user_id": str(response.user.id),
-        "email": response.user.email,
-        "access_token": response.session.access_token,
-        "refresh_token": response.session.refresh_token,
-        "expires_at": response.session.expires_at
-    }
 
 
 
@@ -319,28 +355,42 @@ def login():
 
     if request.method == "POST":
         ip = client_ip()
-        # Count the attempt up front; a successful login clears the count.
-        if not login_limiter.try_hit(ip):  # TC-04.1.2
-            error = ("Too many failed login attempts. Please try again in "
-                     f"{wait_message(login_limiter.retry_after(ip))}.")
-            return render_template("login.html", error=error), 429
 
-        username_or_email = request.form.get("username_or_email", "").strip()
+        if not login_limiter.try_hit(ip):
+            error = (
+                "Too many failed login attempts. Please try again in "
+                f"{wait_message(login_limiter.retry_after(ip))}."
+            )
+
+            return render_template(
+                "login.html",
+                error=error
+            ), 429
+
+        username_or_email = request.form.get(
+            "username_or_email", ""
+        ).strip()
+
         password = request.form.get("password", "")
 
-        username = authenticate(username_or_email, password)
-        if username:
+        user = authenticate(username_or_email, password)
+
+        if user:
             login_limiter.reset(ip)
+
             session.clear()
-            session["username"] = supabase_user.id
-            session["username"] = verified_local_username
+
             session["logged_in"] = True
+            session["username"] = user["username"]
+            session["user_id"] = user["user_id"]
+            session["email"] = user["email"]
+            session["expires_at"] = user["expires_at"]
+
             return redirect(url_for("home"))
 
         error = "Invalid username/email or password."
 
     return render_template("login.html", error=error)
-
 
 # ---------------------------------------------------------------------------
 # Shared page data

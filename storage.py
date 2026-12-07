@@ -519,3 +519,20 @@ def outgoing_requests(db, user):
         "SELECT addressee FROM friendships WHERE requester = ? AND status = 'pending' ORDER BY created_at",
         (user,))]
 
+
+def find_postgres_user_by_username(db, username):
+    """Retrieve the account associated with a username."""
+
+    return db.one(
+        """
+        SELECT
+            p.id,
+            p.username,
+            u.email
+        FROM public.profiles AS p
+        INNER JOIN auth.users AS u
+            ON p.id = u.id
+        WHERE LOWER(p.username) = LOWER(%s)
+        """,
+        (username,)
+    )
