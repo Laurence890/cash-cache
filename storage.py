@@ -12,6 +12,8 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+import psycopg
+from psycopg.rows import dict_row
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -186,7 +188,49 @@ class Database:
         with self.connect() as conn:
             conn.executemany(sql, rows)
 
+class PostgresDatabase:
+    def __init__(self, database_url):
+        if not database_url:
+            raise ValueError("DATABASE_URL is missing.")
 
+        self.database_url = database_url
+
+    @classmethod
+    def from_env(cls):
+        return cls(os.getenv("DATABASE_URL"))
+
+    @contextmanager
+    def connect(self):
+        with psycopg.connect(
+            self.database_url,
+            row_factory=dict_row,
+            connect_timeout=10
+        ) as conn:
+            yield conn
+
+    def query(self, sql, params=()):
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchall()
+
+    def one(self, sql, params=()):
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def execute(self, sql, params=()):
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+
+                result = cur.fetchone() if cur.description else None
+
+                return result, cur.rowcount
+
+    def executemany(self, sql, rows):
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(sql, rows)
 # ======================================================================
 # Users (replaces Supabase auth)
 # ======================================================================
@@ -303,6 +347,49 @@ def record_bill_payment(db, user, sub, paid_on):
     db.execute("UPDATE subscriptions SET due_date = ? WHERE id = ? AND user_key = ?",
                (next_due.isoformat(), sub["id"], user))
     return on_time
+
+def list_postgres_subscriptions(db, user):
+    rows = db.query(
+        """
+        SELECT *
+        FROM public.subscriptions
+        WHERE user_key = %s
+        ORDER BY id
+        """,
+        (user,)
+    )
+
+    for row in rows:
+        row["due_date"] = str(row["due_date"])
+        row["cost"] = float(row["cost"])
+
+        row["billing_date"] = renewal_label(row["due_date"])
+
+        if row.get("category") not in BILL_CATEGORIES:
+            row["category"] = DEFAULT_BILL_CATEGORY
+
+        row["category_label"], row["category_icon"] = (
+            BILL_CATEGORIES[row["category"]]
+        )
+
+    return rows
+
+def add_postgres_subscription(
+    db, user, name, cost, due_date,
+    color="new-subscription-card",
+    category="subscription"
+):
+    if category not in BILL_CATEGORIES:
+        raise ValueError(f"Unknown bill category: {category}")
+
+    db.execute(
+        """
+        INSERT INTO public.subscriptions
+        (user_key, name, cost, due_date, color, category)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (user, name, cost, due_date, color, category)
+    )
 
 
 # ======================================================================
