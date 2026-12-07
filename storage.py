@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
     username       TEXT NOT NULL,
     email          TEXT NOT NULL UNIQUE,
     password_hash  TEXT NOT NULL,
-    created_at     TEXT NOT NULL
+    created_at     TEXT NOT NULL,
+    supabase_id    TEXT UNIQUE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_ci ON users (lower(username));
 
@@ -154,6 +155,24 @@ class Database:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN category TEXT NOT NULL "
                              "DEFAULT 'subscription'")
 
+            user_columns = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(users)"
+                )
+            }
+
+            if "supabase_id" not in user_columns:
+                conn.execute("ALTER TABLE users "
+                            "ADD COLUMN supabase_id TEXT UNIQUE"
+                )
+
+            conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "users_username_ci "
+                        "ON users (lower(username))"
+            )
+
     @classmethod
     def from_env(cls, environ=None):
         environ = os.environ if environ is None else environ
@@ -195,6 +214,50 @@ class DuplicateUser(Exception):
     def __init__(self, field):
         super().__init__(field)
         self.field = field  # "username" or "email"
+        
+def create_supabase_user(
+    db, username, email, supabase_user_id
+):
+    if not supabase_user_id:
+        raise ValueError("Supabase user ID is required")
+
+    if username_taken(db, username):
+        raise DuplicateUser("username")
+
+    if db.one(
+        "SELECT 1 FROM users WHERE email = ?",
+        (email.lower(),)
+    ):
+        raise DuplicateUser("email")
+
+    try:
+        db.execute(
+            """
+            INSERT INTO users (
+                username,
+                email,
+                password_hash,
+                created_at,
+                supabase_user_id
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                username,
+                email.lower(),
+                "SUPABASE_AUTH",
+                now_iso(),
+                supabase_user_id
+            )
+        )
+
+    except sqlite3.IntegrityError as exc:
+        if "supabase_user_id" in str(exc):
+            raise DuplicateUser("supabase_user_id") from exc
+
+        raise DuplicateUser(
+            "email" if "email" in str(exc) else "username"
+        ) from exc
 
 
 def create_user(db, username, email, password_hash):
