@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import psycopg
 from psycopg.rows import dict_row
+import points
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -408,7 +409,6 @@ def record_postgres_bill_payment(
     with db.connect() as conn:
         with conn.cursor() as cur:
 
-            # Retrieve and lock the user's subscription.
             cur.execute(
                 """
                 SELECT id, name, due_date
@@ -426,23 +426,20 @@ def record_postgres_bill_payment(
 
             due = sub["due_date"]
 
-            # Prevent duplicate submissions.
             if due != expected_due:
                 return "already_processed"
 
-            # Prevent payments too far in advance.
             if (due - paid_on).days > window_days:
                 return "too_early"
 
-            # Determine whether payment was on time.
             on_time = paid_on <= due
 
-            # Record the payment.
+            # Record the bill payment.
             cur.execute(
                 """
                 INSERT INTO public.bill_payments
-                (subscription_id, user_key, due_date,
-                 paid_on, on_time)
+                    (subscription_id, user_key, due_date,
+                     paid_on, on_time)
                 VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (subscription_id, due_date)
                 DO NOTHING
@@ -453,10 +450,9 @@ def record_postgres_bill_payment(
             if cur.rowcount == 0:
                 return "already_processed"
 
-            # Calculate the next billing date.
+            # Advance the billing date.
             next_due = add_months(due)
 
-            # Update the subscription.
             cur.execute(
                 """
                 UPDATE public.subscriptions
@@ -466,7 +462,24 @@ def record_postgres_bill_payment(
                 (next_due, sub_id, user)
             )
 
-            return "on_time" if on_time else "late"
+            # Award points for paying on time.
+            if on_time:
+                period = f"{sub_id}:{due.isoformat()}"
+
+                awarded = points.award_postgres_cursor(
+                    cur,
+                    user,
+                    "bill",
+                    period,
+                    paid_on
+                )
+
+                if awarded:
+                    return "on_time_rewarded"
+
+                return "on_time"
+
+            return "late"
 
 # ======================================================================
 # Budgets

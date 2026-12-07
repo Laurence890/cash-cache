@@ -99,49 +99,55 @@ def leaderboard(db, user, friends):
 def award_postgres(db, user, rule, period, today):
     """Award points using Supabase PostgreSQL."""
 
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+            return award_postgres_cursor(
+                cur, user, rule, period, today
+            )
+
+
+def award_postgres_cursor(cur, user, rule, period, today):
+    """Award points within an existing database transaction."""
+
     info = RULES[rule]
     cap = info["monthly_cap"]
 
-    with db.connect() as conn:
-        with conn.cursor() as cur:
+    cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"points:{user}:{rule}",)
+    )
 
-            # Prevent simultaneous requests from exceeding the monthly cap.
-            cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"points:{user}:{rule}",)
-            )
+    if cap is not None:
+        month = today.strftime("%Y-%m")
 
-            if cap is not None:
-                month = today.strftime("%Y-%m")
+        cur.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM public.point_awards
+            WHERE user_key = %s
+            AND rule = %s
+            AND TO_CHAR(awarded_on, 'YYYY-MM') = %s
+            """,
+            (user, rule, month)
+        )
 
-                cur.execute(
-                    """
-                    SELECT COUNT(*) AS n
-                    FROM public.point_awards
-                    WHERE user_key = %s
-                    AND rule = %s
-                    AND TO_CHAR(awarded_on, 'YYYY-MM') = %s
-                    """,
-                    (user, rule, month)
-                )
+        used = cur.fetchone()["n"]
 
-                used = cur.fetchone()["n"]
+        if used >= cap:
+            return False
 
-                if used >= cap:
-                    return False
+    cur.execute(
+        """
+        INSERT INTO public.point_awards
+            (user_key, rule, period, points, awarded_on)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (user_key, rule, period)
+        DO NOTHING
+        """,
+        (user, rule, period, info["points"], today)
+    )
 
-            cur.execute(
-                """
-                INSERT INTO public.point_awards
-                    (user_key, rule, period, points, awarded_on)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (user_key, rule, period)
-                DO NOTHING
-                """,
-                (user, rule, period, info["points"], today)
-            )
-
-            return cur.rowcount > 0
+    return cur.rowcount > 0
 
 def total_points_postgres(db, user):
     return db.one(
@@ -152,3 +158,74 @@ def total_points_postgres(db, user):
         """,
         (user,)
     )["n"]
+
+def recent_awards_postgres(db, user, limit=5):
+    rows = db.query(
+        """
+        SELECT rule, points, awarded_on
+        FROM public.point_awards
+        WHERE user_key = %s
+        ORDER BY awarded_on DESC, rule, period
+        LIMIT %s
+        """,
+        (user, limit)
+    )
+
+    for row in rows:
+        row["awarded_on"] = row["awarded_on"].isoformat()
+        row["label"] = RULES.get(
+            row["rule"], {}
+        ).get("label", "Other points")
+
+    return rows
+
+def monthly_points_postgres(db, user, today):
+    return db.one(
+        """
+        SELECT COALESCE(SUM(points), 0) AS n
+        FROM public.point_awards
+        WHERE user_key = %s
+        AND TO_CHAR(awarded_on, 'YYYY-MM') = %s
+        """,
+        (user, today.strftime("%Y-%m"))
+    )["n"]
+
+def leaderboard_postgres(db, user, friends):
+    rows = []
+
+    for user_id in [user] + list(friends):
+
+        profile = db.one(
+            """
+            SELECT username
+            FROM public.profiles
+            WHERE id = %s
+            """,
+            (user_id,)
+        )
+
+        if profile is None:
+            continue
+
+        pts = total_points_postgres(db, user_id)
+
+        rows.append({
+            "user_id": str(user_id),
+            "username": profile["username"],
+            "points": pts,
+            "level": level_for(pts),
+            "is_you": str(user_id) == str(user)
+        })
+
+    rows.sort(
+        key=lambda r: (-r["points"], r["username"].lower())
+    )
+
+    for i, row in enumerate(rows):
+        row["rank"] = (
+            rows[i - 1]["rank"]
+            if i and row["points"] == rows[i - 1]["points"]
+            else i + 1
+        )
+
+    return rows

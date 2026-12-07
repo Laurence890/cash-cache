@@ -631,6 +631,7 @@ def remove_subscription(subscription_id):
 
 @app.route("/subscriptions/<int:sub_id>/paid", methods=["POST"])
 def mark_bill_paid(sub_id):
+
     user = current_user_key()
     now = today()
 
@@ -662,6 +663,9 @@ def mark_bill_paid(sub_id):
 
     elif result == "already_processed":
         flash("This bill has already been processed or updated.")
+
+    elif result == "on_time_rewarded":
+        flash("Bill successfully paid on time! You earned 50 points!")
 
     elif result == "on_time":
         flash("Bill successfully marked paid on time!")
@@ -845,23 +849,41 @@ def lookup_username(name):
 @app.route("/social")
 def social():
     user = current_user_key()
-    board = friends_leaderboard(user)
-    me = next(row for row in board if row["is_you"])
-    friends = sorted((row for row in board if not row["is_you"]), key=lambda r: r["username"].lower())
+
+    # Retrieve leaderboard information from Supabase.
+    board = points.leaderboard_postgres(
+        postgres_db,
+        user,
+        []
+    )
+
+    me = next(
+        (row for row in board if row["is_you"]),
+        None
+    )
+
+    if me is None:
+        return "User profile not found.", 404
+
+    friends = sorted(
+        (row for row in board if not row["is_you"]),
+        key=lambda r: r["username"].lower()
+    )
 
     return render_template(
         "social.html",
         friends=friends,
         current_user=me,
         leaderboard=board,
-        incoming=storage.incoming_requests(db, user),
-        outgoing=storage.outgoing_requests(db, user),
+        incoming=[],
+        outgoing=[],
         rules=points.RULES,
-        awards=points.recent_awards(db, user),
-        month_points=db.one(
-            "SELECT COALESCE(SUM(points), 0) AS n FROM point_awards "
-            "WHERE user_key = ? AND awarded_on LIKE ?",
-            (user, today().strftime("%Y-%m") + "%"))["n"],
+        awards=points.recent_awards_postgres(
+            postgres_db, user
+        ),
+        month_points=points.monthly_points_postgres(
+            postgres_db, user, today()
+        ),
     )
 
 
