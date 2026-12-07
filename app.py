@@ -516,24 +516,46 @@ def parse_date(text):
         return None
 
 
-@app.route("/subscriptions", methods=["GET", "POST"])  # old address, still works
-@app.route("/bills", methods=["GET", "POST"])          # listed last: url_for builds this one
+@app.route("/subscriptions", methods=["GET", "POST"])
+@app.route("/bills", methods=["GET", "POST"])
 def subscriptions():
-    """Recurring bills: rent, utilities, phone, insurance, subscriptions and more."""
+    """Recurring bills and subscriptions."""
+
     user = current_user_key()
     error, form = "", {}
+
     if request.method == "POST":
-        form = {key: request.form.get(key, "").strip()
-                for key in ("name", "cost", "billing_date", "category")}
+        form = {
+            key: request.form.get(key, "").strip()
+            for key in ("name", "cost", "billing_date", "category")
+        }
+
         cost = parse_amount(form["cost"])
-        due = parse_date(form["billing_date"])  # TC-05.0.5
+        due = parse_date(form["billing_date"])
         category = form["category"] or storage.DEFAULT_BILL_CATEGORY
 
-        if form["name"] and cost is not None and due is not None and category in storage.BILL_CATEGORIES:
-            storage.add_subscription(db, user, form["name"][:100], round(cost, 2), due.isoformat(),
-                                     category=category)
-            return redirect(url_for("subscriptions", type=request.args.get("type") or None))
-        # TC-05.0.6: show the page again with the problem and what was typed.
+        if (
+            form["name"]
+            and cost is not None
+            and due is not None
+            and category in storage.BILL_CATEGORIES
+        ):
+            storage.add_postgres_subscription(
+                postgres_db,
+                user,
+                form["name"][:100],
+                round(cost, 2),
+                due.isoformat(),
+                category=category
+            )
+
+            return redirect(
+                url_for(
+                    "subscriptions",
+                    type=request.args.get("type") or None
+                )
+            )
+
         if not form["name"]:
             error = "Enter a name for the bill."
         elif cost is None:
@@ -543,23 +565,41 @@ def subscriptions():
         else:
             error = "Choose a bill type."
 
-    rows = storage.list_subscriptions(db, user)
+    rows = storage.list_postgres_subscriptions(
+        postgres_db, user
+    )
+
     for index, row in enumerate(rows):
-        row["index"] = index           # position used by the Remove button
+        row["index"] = index
+
     total_cost = sum(item["cost"] for item in rows)
 
-    # One group per bill type that has bills, in BILL_CATEGORIES order.
     groups = []
+
     for key, (label, icon) in storage.BILL_CATEGORIES.items():
-        items = sorted((r for r in rows if r["category"] == key), key=lambda r: r["due_date"])
+        items = sorted(
+            (r for r in rows if r["category"] == key),
+            key=lambda r: r["due_date"]
+        )
+
         if items:
-            groups.append({"key": key, "label": label, "icon": icon, "bills": items,
-                           "total": sum(r["cost"] for r in items)})
+            groups.append({
+                "key": key,
+                "label": label,
+                "icon": icon,
+                "bills": items,
+                "total": sum(r["cost"] for r in items)
+            })
 
     selected = request.args.get("type", "")
+
     if selected not in storage.BILL_CATEGORIES:
         selected = ""
-    shown = [g for g in groups if not selected or g["key"] == selected]
+
+    shown = [
+        g for g in groups
+        if not selected or g["key"] == selected
+    ]
 
     return render_template(
         "subscriptions.html",
@@ -570,37 +610,19 @@ def subscriptions():
         selected=selected,
         categories=storage.BILL_CATEGORIES,
         error=error,
-        form=form,
+        form=form
     ), 400 if error else 200
-
 
 @app.route("/subscriptions/remove/<int:subscription_index>", methods=["POST"])
 def remove_subscription(subscription_index):
-    storage.remove_subscription_at(db, current_user_key(), subscription_index)
+    flash("Subscription removal is currently being migrated.")
     return redirect(url_for("subscriptions"))
+
 
 
 @app.route("/subscriptions/<int:sub_id>/paid", methods=["POST"])
 def mark_bill_paid(sub_id):
-    """Records that the user paid this bill. It only records: the app never
-    moves money (SRS 12.2.1)."""
-    user = current_user_key()
-    sub = storage.get_subscription(db, user, sub_id)
-    if not sub:
-        return "Bill not found.", 404
-    now = today()
-    due = date.fromisoformat(sub["due_date"])
-    if (due - now).days > BILL_PAY_WINDOW_DAYS:
-        flash(f"You can mark a bill paid up to {BILL_PAY_WINDOW_DAYS} days before it's due.")
-        return redirect(url_for("subscriptions"))
-
-    on_time = storage.record_bill_payment(db, user, sub, now)
-    if not on_time:
-        flash(f"{sub['name']} marked paid. It was past its due date, so no points this time.")
-    elif points.award(db, user, "bill", f"{sub_id}:{sub['due_date']}", now):
-        flash(f"{sub['name']} paid on time: +{points.RULES['bill']['points']} points!")
-    else:
-        flash(f"{sub['name']} marked paid. You've reached this month's limit of points for bills.")
+    flash("Bill payments are currently being migrated.")
     return redirect(url_for("subscriptions"))
 
 
