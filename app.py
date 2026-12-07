@@ -569,9 +569,6 @@ def subscriptions():
         postgres_db, user
     )
 
-    for index, row in enumerate(rows):
-        row["index"] = index
-
     total_cost = sum(item["cost"] for item in rows)
 
     groups = []
@@ -613,9 +610,21 @@ def subscriptions():
         form=form
     ), 400 if error else 200
 
-@app.route("/subscriptions/remove/<int:subscription_index>", methods=["POST"])
-def remove_subscription(subscription_index):
-    flash("Subscription removal is currently being migrated.")
+@app.route("/subscriptions/remove/<int:subscription_id>", methods=["POST"])
+def remove_subscription(subscription_id):
+    user = current_user_key()
+
+    removed = storage.remove_postgres_subscription(
+        postgres_db,
+        user,
+        subscription_id
+    )
+
+    if removed:
+        flash("Subscription successfully removed.")
+    else:
+        flash("Subscription not found.")
+
     return redirect(url_for("subscriptions"))
 
 

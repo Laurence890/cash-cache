@@ -74,7 +74,7 @@
                         <button type="submit" class="add-subscription-button"><i data-lucide="check"></i>Mark Paid</button>
                     </form>
                     <form method="POST"
-                          action="{{ url_for('remove_subscription', subscription_index=subscription.index) }}"
+                          action="{{ url_for('remove_subscription', subscription_id=subscription.id) }}"
                           onsubmit='return confirm({{ ("Remove " ~ subscription.name ~ "?")|tojson }});'>
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="remove-subscription-button">Remove</button>

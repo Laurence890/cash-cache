@@ -391,6 +391,16 @@ def add_postgres_subscription(
         (user, name, cost, due_date, color, category)
     )
 
+def remove_postgres_subscription(db, user, subscription_id):
+    result, rowcount = db.execute(
+        """
+        DELETE FROM public.subscriptions
+        WHERE id = %s AND user_key = %s
+        """,
+        (subscription_id, user)
+    )
+
+    return rowcount > 0
 
 # ======================================================================
 # Budgets
