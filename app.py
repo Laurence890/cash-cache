@@ -24,6 +24,8 @@ import storage
 # Supabase Authentication
 # ---------------------------------------------------------------------------
 
+load_dotenv()
+
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 
@@ -37,8 +39,6 @@ def get_supabase_client():
             auto_refresh_token=False
         )
     )
-
-load_dotenv()
 
 app = Flask(__name__)
 
@@ -64,13 +64,6 @@ plaid_store = plaid.PlaidStore(db)
 postgres_db = storage.PostgresDatabase.from_env() #postgres database connection
 
 test_user_id = "63f83fe7-eed4-46c3-9557-2c963252f92a"
-
-print(
-    storage.list_postgres_subscriptions(
-        postgres_db,
-        test_user_id
-    )
-)
 
 def plaid_ready():
     return bool(plaid_client and plaid_cipher and plaid_store)
@@ -795,7 +788,10 @@ def remove_friend(username):
 # ---------------------------------------------------------------------------
 # Registration (accounts live in the local database; replaces Supabase)
 # ---------------------------------------------------------------------------
-REGISTER_SUCCESS = "Account created! You can now log in."
+
+REGISTER_SUCCESS = (
+    "Registration submitted! Check your email if confirmation is required."
+)
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -805,46 +801,73 @@ def register():
 
     if request.method == "POST":
         ip = client_ip()
-        if not register_limiter.try_hit(ip):  # TC-04.1.3
-            error = ("Too many sign-up attempts. Please try again in "
-                     f"{wait_message(register_limiter.retry_after(ip))}.")
-            return render_template("register.html", error=error, success=success), 429
+
+        if not register_limiter.try_hit(ip):
+            error = (
+                "Too many sign-up attempts. Please try again in "
+                f"{wait_message(register_limiter.retry_after(ip))}."
+            )
+            return render_template(
+                "register.html",
+                error=error,
+                success=success
+            ), 429
 
         username = request.form.get("username", "").strip()
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
         confirm_password = request.form.get("confirm_password", "")
 
-        error = validate_registration(username, email, password, confirm_password)
+        error = validate_registration(
+            username, email, password, confirm_password
+        )
 
         if not error:
             try:
-                storage.create_user(db, username, email, generate_password_hash(password))
-            except storage.DuplicateUser as exc:
-                if exc.field == "email":
-                    error = "Registration failed: an account with this email already exists."
-                else:
-                    error = "That username is already taken."
-            except Exception as exc:
-                # TC-04.0.11: log the details, show the user a generic message.
-                app.logger.warning("Registration failed: %s", exc)
-                error = "Registration failed. Please try again later."
-            else:
-                success = REGISTER_SUCCESS
+                client = get_supabase_client()
 
-    return render_template("register.html", error=error, success=success)
+                response = client.auth.sign_up({
+                    "email": email,
+                    "password": password,
+                    "options": {
+                        "data": {
+                            "username": username
+                        }
+                    }
+                })
+
+                if response.user is not None:
+                    success = REGISTER_SUCCESS
+                else:
+                    error = "Registration failed. Please try again."
+
+            except Exception as exc:
+                app.logger.warning(
+                    "Supabase registration failed: %s",
+                    type(exc).__name__
+                )
+                error = "Registration failed. Please try again later."
+
+    return render_template(
+        "register.html",
+        error=error,
+        success=success
+    )
 
 
 def validate_registration(username, email, password, confirm_password):
     """Return an error message, or "" if the registration form is valid."""
+
     if not username or not email or not password or not confirm_password:
         return "Please fill out all fields."
 
-    if not USERNAME_PATTERN.match(username):  # TC-04.0.9
-        return ("Username must be 3-30 characters and use only letters, numbers, "
-                "dots, dashes or underscores.")
+    if not USERNAME_PATTERN.match(username):
+        return (
+            "Username must be 3-30 characters and use only letters, numbers, "
+            "dots, dashes or underscores."
+        )
 
-    if not EMAIL_PATTERN.match(email):  # TC-04.0.8
+    if not EMAIL_PATTERN.match(email):
         return "Please enter a valid email address."
 
     if password != confirm_password:
@@ -853,18 +876,14 @@ def validate_registration(username, email, password, confirm_password):
     if len(password) < MIN_PASSWORD_LENGTH:
         return f"Password must contain at least {MIN_PASSWORD_LENGTH} characters."
 
-    if not password.strip():  # TC-04.0.6
+    if not password.strip():
         return "Password cannot be only spaces."
 
-    if any(unicodedata.category(ch) == "Cc" for ch in password):  # TC-04.0.1
+    if any(unicodedata.category(ch) == "Cc" for ch in password):
         return "Password cannot contain control characters such as tabs or line breaks."
 
-    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:  # TC-04.0.2
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
         return "Password is too long (maximum 72 characters, fewer if it uses emoji or accents)."
-
-    dev = get_dev_account()
-    if (dev and username.lower() == dev["username"].lower()) or storage.username_taken(db, username):
-        return "That username is already taken."  # TC-04.0.10
 
     return ""
 
