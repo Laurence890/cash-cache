@@ -63,8 +63,6 @@ plaid_cipher = plaid.TokenCipher.from_env()   # PLAID_TOKEN_KEY
 plaid_store = plaid.PlaidStore(db)
 postgres_db = storage.PostgresDatabase.from_env() #postgres database connection
 
-test_user_id = "63f83fe7-eed4-46c3-9557-2c963252f92a"
-
 def plaid_ready():
     return bool(plaid_client and plaid_cipher and plaid_store)
 
