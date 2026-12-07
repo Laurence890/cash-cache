@@ -96,3 +96,59 @@ def leaderboard(db, user, friends):
         row["rank"] = rows[i - 1]["rank"] if i and row["points"] == rows[i - 1]["points"] else i + 1
     return rows
 
+def award_postgres(db, user, rule, period, today):
+    """Award points using Supabase PostgreSQL."""
+
+    info = RULES[rule]
+    cap = info["monthly_cap"]
+
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+
+            # Prevent simultaneous requests from exceeding the monthly cap.
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"points:{user}:{rule}",)
+            )
+
+            if cap is not None:
+                month = today.strftime("%Y-%m")
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS n
+                    FROM public.point_awards
+                    WHERE user_key = %s
+                    AND rule = %s
+                    AND TO_CHAR(awarded_on, 'YYYY-MM') = %s
+                    """,
+                    (user, rule, month)
+                )
+
+                used = cur.fetchone()["n"]
+
+                if used >= cap:
+                    return False
+
+            cur.execute(
+                """
+                INSERT INTO public.point_awards
+                    (user_key, rule, period, points, awarded_on)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (user_key, rule, period)
+                DO NOTHING
+                """,
+                (user, rule, period, info["points"], today)
+            )
+
+            return cur.rowcount > 0
+
+def total_points_postgres(db, user):
+    return db.one(
+        """
+        SELECT COALESCE(SUM(points), 0) AS n
+        FROM public.point_awards
+        WHERE user_key = %s
+        """,
+        (user,)
+    )["n"]
