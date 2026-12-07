@@ -402,6 +402,72 @@ def remove_postgres_subscription(db, user, subscription_id):
 
     return rowcount > 0
 
+def record_postgres_bill_payment(
+    db, user, sub_id, expected_due, paid_on, window_days=30
+):
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+
+            # Retrieve and lock the user's subscription.
+            cur.execute(
+                """
+                SELECT id, name, due_date
+                FROM public.subscriptions
+                WHERE id = %s AND user_key = %s
+                FOR UPDATE
+                """,
+                (sub_id, user)
+            )
+
+            sub = cur.fetchone()
+
+            if sub is None:
+                return "not_found"
+
+            due = sub["due_date"]
+
+            # Prevent duplicate submissions.
+            if due != expected_due:
+                return "already_processed"
+
+            # Prevent payments too far in advance.
+            if (due - paid_on).days > window_days:
+                return "too_early"
+
+            # Determine whether payment was on time.
+            on_time = paid_on <= due
+
+            # Record the payment.
+            cur.execute(
+                """
+                INSERT INTO public.bill_payments
+                (subscription_id, user_key, due_date,
+                 paid_on, on_time)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (subscription_id, due_date)
+                DO NOTHING
+                """,
+                (sub_id, user, due, paid_on, on_time)
+            )
+
+            if cur.rowcount == 0:
+                return "already_processed"
+
+            # Calculate the next billing date.
+            next_due = add_months(due)
+
+            # Update the subscription.
+            cur.execute(
+                """
+                UPDATE public.subscriptions
+                SET due_date = %s
+                WHERE id = %s AND user_key = %s
+                """,
+                (next_due, sub_id, user)
+            )
+
+            return "on_time" if on_time else "late"
+
 # ======================================================================
 # Budgets
 # ======================================================================

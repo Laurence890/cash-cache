@@ -71,6 +71,7 @@
                 <div class="sub-actions">
                     <form method="POST" action="{{ url_for('mark_bill_paid', sub_id=subscription.id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="due_date" value="{{ subscription.due_date }}">
                         <button type="submit" class="add-subscription-button"><i data-lucide="check"></i>Mark Paid</button>
                     </form>
                     <form method="POST"

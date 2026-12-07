@@ -631,7 +631,44 @@ def remove_subscription(subscription_id):
 
 @app.route("/subscriptions/<int:sub_id>/paid", methods=["POST"])
 def mark_bill_paid(sub_id):
-    flash("Bill payments are currently being migrated.")
+    user = current_user_key()
+    now = today()
+
+    expected_due = parse_date(
+        request.form.get("due_date", "")
+    )
+
+    if expected_due is None:
+        flash("Invalid billing date.")
+        return redirect(url_for("subscriptions"))
+
+    result = storage.record_postgres_bill_payment(
+        postgres_db,
+        user,
+        sub_id,
+        expected_due,
+        now,
+        BILL_PAY_WINDOW_DAYS
+    )
+
+    if result == "not_found":
+        return "Bill not found.", 404
+
+    elif result == "too_early":
+        flash(
+            f"You can mark a bill paid up to "
+            f"{BILL_PAY_WINDOW_DAYS} days before it's due."
+        )
+
+    elif result == "already_processed":
+        flash("This bill has already been processed or updated.")
+
+    elif result == "on_time":
+        flash("Bill successfully marked paid on time!")
+
+    elif result == "late":
+        flash("Bill marked paid after its due date.")
+
     return redirect(url_for("subscriptions"))
 
 
