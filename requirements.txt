@@ -1,5 +1,7 @@
 Flask
 gunicorn
 supabase
+flask-session
+cachelib
 python-dotenv
 httpx
