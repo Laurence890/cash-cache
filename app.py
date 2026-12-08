@@ -775,28 +775,62 @@ def parse_month(text, default):
 
 
 def bills_for_month(user, first, now):
-    """Each subscription's bill in the month starting at `first`, with a status:
-    paid (a payment was recorded for that due date), overdue (the current bill,
-    past due) or upcoming. Months before a subscription's current bill show
-    only bills that were marked paid."""
+    """Each subscription's bill in the month starting at first."""
+
     days_in_month = calendar.monthrange(first.year, first.month)[1]
-    paid_dates = {(row["subscription_id"], row["due_date"].isoformat()) for row in postgres_db.query(
-        "SELECT subscription_id, due_date FROM public.bill_payments WHERE user_key = %s", (user,))}
+
+    # Retrieve paid bills from Supabase PostgreSQL.
+    paid_dates = {
+        (row["subscription_id"], str(row["due_date"]))
+        for row in postgres_db.query(
+            """
+            SELECT subscription_id, due_date
+            FROM public.bill_payments
+            WHERE user_key = %s
+            """,
+            (user,)
+        )
+    }
+
     bills = []
-    for sub in storage.list_postgres_subscriptions(postgres_db, user):
+
+    # Retrieve subscriptions from the same database as the bills page.
+    subscriptions = storage.list_postgres_subscriptions(
+        postgres_db, user
+    )
+
+    for sub in subscriptions:
         next_due = date.fromisoformat(sub["due_date"])
-        due = first.replace(day=min(next_due.day, days_in_month))
+
+        due = first.replace(
+            day=min(next_due.day, days_in_month)
+        )
+
         if (sub["id"], due.isoformat()) in paid_dates:
             status = "paid"
+
         elif due < next_due:
             continue
+
         elif due == next_due and due < now:
             status = "overdue"
+
         else:
             status = "upcoming"
-        bills.append({"name": sub["name"], "cost": sub["cost"], "due": due, "status": status,
-                      "category": sub["category_label"], "icon": sub["category_icon"]})
-    bills.sort(key=lambda b: (b["due"], b["name"].lower()))
+
+        bills.append({
+            "name": sub["name"],
+            "cost": sub["cost"],
+            "due": due,
+            "status": status,
+            "category": sub["category_label"],
+            "icon": sub["category_icon"]
+        })
+
+    bills.sort(
+        key=lambda b: (b["due"], b["name"].lower())
+    )
+
     return bills
 
 
@@ -838,17 +872,26 @@ def reminders():
 # Social: friends and the leaderboard (FR-7, 11.1.5)
 # ---------------------------------------------------------------------------
 
-def lookup_profile(name):
-    """{"id", "username"} for an existing username (any case), or None."""
-    return storage.find_postgres_profile(postgres_db, name)
+def lookup_username(name):
+    """Retrieve a Supabase user's profile by username."""
+    return storage.find_postgres_profile(
+        postgres_db, name
+    )
 
 
 @app.route("/social")
 def social():
     user = current_user_key()
 
-    # Retrieve leaderboard information from Supabase.
-    board = friends_leaderboard(user)
+    friend_ids = storage.postgres_friends_of(
+        postgres_db, user
+    )
+
+    board = points.leaderboard_postgres(
+        postgres_db,
+        user,
+        friend_ids
+    )
 
     me = next(
         (row for row in board if row["is_you"]),
@@ -868,8 +911,12 @@ def social():
         friends=friends,
         current_user=me,
         leaderboard=board,
-        incoming=storage.postgres_incoming_requests(postgres_db, user),
-        outgoing=storage.postgres_outgoing_requests(postgres_db, user),
+        incoming=storage.postgres_incoming_requests(
+            postgres_db, user
+        ),
+        outgoing=storage.postgres_outgoing_requests(
+            postgres_db, user
+        ),
         rules=points.RULES,
         awards=points.recent_awards_postgres(
             postgres_db, user
@@ -883,39 +930,81 @@ def social():
 @app.route("/social/friends/add", methods=["POST"])
 def add_friend():
     user = current_user_key()
+
     name = request.form.get("username", "").strip()
-    profile = lookup_profile(name) if name else None
+
+    other = lookup_username(name) if name else None
+
     if not name:
         flash("Enter a username to send a friend request.")
-    elif profile is None:
+
+    elif other is None:
         flash(f"No user called {name[:30]} was found.")
-    elif profile["id"] == str(user):
+
+    elif str(other["id"]) == str(user):
         flash("You can't add yourself as a friend.")
+
     else:
-        other = profile["username"]
-        result = storage.send_postgres_friend_request(postgres_db, user, profile["id"])
-        flash({"sent": f"Friend request sent to {other}.",
-               "accepted": f"You and {other} are now friends.",
-               "exists": f"You already have a request or friendship with {other}."}[result])
+        result = storage.send_postgres_friend_request(
+            postgres_db,
+            user,
+            str(other["id"])
+        )
+
+        username = other["username"]
+
+        flash({
+            "sent": f"Friend request sent to {username}.",
+            "accepted": f"You and {username} are now friends.",
+            "exists": f"You already have a request or friendship with {username}.",
+            "self": "You can't add yourself as a friend."
+        }[result])
+
     return redirect(url_for("social"))
 
 
 @app.route("/social/friends/<username>/accept", methods=["POST"])
 def accept_friend(username):
-    profile = lookup_profile(username)
-    if profile and storage.accept_postgres_friend_request(postgres_db, current_user_key(), profile["id"]):
-        flash(f"You and {username} are now friends.")
+    user = current_user_key()
+
+    other = lookup_username(username)
+
+    if other is None:
+        flash("User not found.")
+
+    elif storage.accept_postgres_friend_request(
+        postgres_db,
+        user,
+        str(other["id"])
+    ):
+        flash(f"You and {other['username']} are now friends.")
+
     else:
         flash("That friend request no longer exists.")
-    return redirect(url_for("social"))
 
+    return redirect(url_for("social"))
 
 @app.route("/social/friends/<username>/remove", methods=["POST"])
 def remove_friend(username):
-    """Declines a request, cancels one you sent, or removes a friend."""
-    profile = lookup_profile(username)
-    if profile and storage.remove_postgres_friendship(postgres_db, current_user_key(), profile["id"]):
-        flash(f"{username} removed.")
+    """Decline, cancel, or remove a friendship."""
+
+    user = current_user_key()
+
+    other = lookup_username(username)
+
+    if other is None:
+        flash("User not found.")
+
+    elif storage.remove_postgres_friendship(
+        postgres_db,
+        user,
+        str(other["id"])
+    ):
+        flash(f"{other['username']} removed.")
+
+    else:
+        flash("Friendship or friend request not found.")
+
     return redirect(url_for("social"))
 
 

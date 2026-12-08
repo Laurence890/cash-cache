@@ -659,7 +659,7 @@ def friendship(db, a, b):
 
 
 def send_friend_request(db, user, other):
-    """Returns 'sent', 'accepted' (they had already asked you), or 'exists'."""
+    """Returns 'sent', 'accepted' (they had already asked you), 'exists' or 'self'."""
     row = friendship(db, user, other)
     if row:
         if row["status"] == "pending" and row["requester"] == other:
@@ -715,8 +715,10 @@ def find_postgres_profile(db, name):
 
 
 def send_postgres_friend_request(db, user, other):
-    """Returns 'sent', 'accepted' (they had already asked you), or 'exists'.
+    """Returns 'sent', 'accepted' (they had already asked you), 'exists' or 'self'.
     One transaction, so two people asking each other at once can't both win."""
+    if str(user) == str(other):
+        return "self"
     with db.connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
