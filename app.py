@@ -1110,7 +1110,11 @@ def load_bank_data(sync):
         return data
     if sync and data["items"] and not data["errors"]:
         try:
-            points.record_sync_day(db, user, today())  # "Track expenses for 7 days"
+            points.record_sync_day_postgres(
+                postgres_db,
+                user,
+                today()
+            )
         except Exception:
             app.logger.exception("Recording the sync day failed")
     return data

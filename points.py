@@ -229,3 +229,55 @@ def leaderboard_postgres(db, user, friends):
         )
 
     return rows
+
+def record_sync_day_postgres(db, user, today):
+    """Award 100 points for every 7 unique bank sync days."""
+
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+
+            cur.execute(
+                """
+                SELECT pg_advisory_xact_lock(
+                    hashtextextended(%s, 0)
+                )
+                """,
+                (f"sync-days:{user}",)
+            )
+
+            cur.execute(
+                """
+                INSERT INTO public.sync_days (user_key, day)
+                VALUES (%s, %s)
+                ON CONFLICT (user_key, day) DO NOTHING
+                """,
+                (user, today)
+            )
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM public.sync_days
+                WHERE user_key = %s
+                """,
+                (user,)
+            )
+
+            days = cur.fetchone()["n"]
+
+            awarded = False
+
+            for block in range(
+                STREAK_DAYS,
+                days + 1,
+                STREAK_DAYS
+            ):
+                awarded |= award_postgres_cursor(
+                    cur,
+                    user,
+                    "streak",
+                    f"{block}-days",
+                    today
+                )
+
+            return awarded
