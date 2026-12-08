@@ -838,23 +838,24 @@ def reminders():
 # ---------------------------------------------------------------------------
 
 def lookup_username(name):
-    """The real spelling of an existing username, or None."""
-    found = storage.find_username(db, name)
-    dev = get_dev_account()
-    if not found and dev and dev["username"].lower() == name.lower():
-        found = dev["username"]
-    return found
+    """Retrieve a Supabase user's profile by username."""
+    return storage.find_postgres_profile(
+        postgres_db, name
+    )
 
 
 @app.route("/social")
 def social():
     user = current_user_key()
 
-    # Retrieve leaderboard information from Supabase.
+    friend_ids = storage.postgres_friends_of(
+        postgres_db, user
+    )
+
     board = points.leaderboard_postgres(
         postgres_db,
         user,
-        []
+        friend_ids
     )
 
     me = next(
@@ -875,8 +876,12 @@ def social():
         friends=friends,
         current_user=me,
         leaderboard=board,
-        incoming=[],
-        outgoing=[],
+        incoming=storage.postgres_incoming_requests(
+            postgres_db, user
+        ),
+        outgoing=storage.postgres_outgoing_requests(
+            postgres_db, user
+        ),
         rules=points.RULES,
         awards=points.recent_awards_postgres(
             postgres_db, user
@@ -890,36 +895,81 @@ def social():
 @app.route("/social/friends/add", methods=["POST"])
 def add_friend():
     user = current_user_key()
+
     name = request.form.get("username", "").strip()
+
     other = lookup_username(name) if name else None
+
     if not name:
         flash("Enter a username to send a friend request.")
+
     elif other is None:
         flash(f"No user called {name[:30]} was found.")
-    elif other == user:
+
+    elif str(other["id"]) == str(user):
         flash("You can't add yourself as a friend.")
+
     else:
-        result = storage.send_friend_request(db, user, other)
-        flash({"sent": f"Friend request sent to {other}.",
-               "accepted": f"You and {other} are now friends.",
-               "exists": f"You already have a request or friendship with {other}."}[result])
+        result = storage.send_postgres_friend_request(
+            postgres_db,
+            user,
+            str(other["id"])
+        )
+
+        username = other["username"]
+
+        flash({
+            "sent": f"Friend request sent to {username}.",
+            "accepted": f"You and {username} are now friends.",
+            "exists": f"You already have a request or friendship with {username}.",
+            "self": "You can't add yourself as a friend."
+        }[result])
+
     return redirect(url_for("social"))
 
 
 @app.route("/social/friends/<username>/accept", methods=["POST"])
 def accept_friend(username):
-    if storage.accept_friend_request(db, current_user_key(), username):
-        flash(f"You and {username} are now friends.")
+    user = current_user_key()
+
+    other = lookup_username(username)
+
+    if other is None:
+        flash("User not found.")
+
+    elif storage.accept_postgres_friend_request(
+        postgres_db,
+        user,
+        str(other["id"])
+    ):
+        flash(f"You and {other['username']} are now friends.")
+
     else:
         flash("That friend request no longer exists.")
-    return redirect(url_for("social"))
 
+    return redirect(url_for("social"))
 
 @app.route("/social/friends/<username>/remove", methods=["POST"])
 def remove_friend(username):
-    """Declines a request, cancels one you sent, or removes a friend."""
-    if storage.remove_friendship(db, current_user_key(), username):
-        flash(f"{username} removed.")
+    """Decline, cancel, or remove a friendship."""
+
+    user = current_user_key()
+
+    other = lookup_username(username)
+
+    if other is None:
+        flash("User not found.")
+
+    elif storage.remove_postgres_friendship(
+        postgres_db,
+        user,
+        str(other["id"])
+    ):
+        flash(f"{other['username']} removed.")
+
+    else:
+        flash("Friendship or friend request not found.")
+
     return redirect(url_for("social"))
 
 
