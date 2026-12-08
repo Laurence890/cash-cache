@@ -625,3 +625,127 @@ def find_postgres_user_by_username(db, username):
         """,
         (username,)
     )
+
+def find_postgres_profile(db, username):
+    return db.one(
+        """
+        SELECT id, username
+        FROM public.profiles
+        WHERE LOWER(username) = LOWER(%s)
+        """,
+        (username,)
+    )
+
+def send_postgres_friend_request(db, user, other):
+    user = str(user)
+    other = str(other)
+
+    if user == other:
+        return "self"
+
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+
+            cur.execute(
+                """
+                INSERT INTO public.friendships
+                    (requester, addressee, status)
+                VALUES (%s, %s, 'pending')
+                ON CONFLICT DO NOTHING
+                """,
+                (user, other)
+            )
+
+            if cur.rowcount > 0:
+                return "sent"
+
+            cur.execute(
+                """
+                UPDATE public.friendships
+                SET status = 'accepted'
+                WHERE requester = %s
+                AND addressee = %s
+                AND status = 'pending'
+                """,
+                (other, user)
+            )
+
+            if cur.rowcount > 0:
+                return "accepted"
+
+            return "exists"
+
+def accept_postgres_friend_request(db, user, requester):
+    _, count = db.execute(
+        """
+        UPDATE public.friendships
+        SET status = 'accepted'
+        WHERE requester = %s
+        AND addressee = %s
+        AND status = 'pending'
+        """,
+        (requester, user)
+    )
+
+    return count > 0
+
+def remove_postgres_friendship(db, user, other):
+    _, count = db.execute(
+        """
+        DELETE FROM public.friendships
+        WHERE (requester = %s AND addressee = %s)
+        OR (requester = %s AND addressee = %s)
+        """,
+        (user, other, other, user)
+    )
+
+    return count > 0
+
+def postgres_friends_of(db, user):
+    rows = db.query(
+        """
+        SELECT
+            CASE
+                WHEN requester = %s THEN addressee
+                ELSE requester
+            END AS user_id
+        FROM public.friendships
+        WHERE status = 'accepted'
+        AND (requester = %s OR addressee = %s)
+        """,
+        (user, user, user)
+    )
+
+    return [str(row["user_id"]) for row in rows]
+
+def postgres_incoming_requests(db, user):
+    rows = db.query(
+        """
+        SELECT p.username
+        FROM public.friendships AS f
+        JOIN public.profiles AS p
+            ON f.requester = p.id
+        WHERE f.addressee = %s
+        AND f.status = 'pending'
+        ORDER BY f.created_at
+        """,
+        (user,)
+    )
+
+    return [row["username"] for row in rows]
+
+def postgres_outgoing_requests(db, user):
+    rows = db.query(
+        """
+        SELECT p.username
+        FROM public.friendships AS f
+        JOIN public.profiles AS p
+            ON f.addressee = p.id
+        WHERE f.requester = %s
+        AND f.status = 'pending'
+        ORDER BY f.created_at
+        """,
+        (user,)
+    )
+
+    return [row["username"] for row in rows]
