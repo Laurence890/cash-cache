@@ -1,128 +1,151 @@
+import os
+import time
 import unittest
 from datetime import date, timedelta
-from app import app
-from extensions import db
-from models import User, BudgetGoal
+from unittest.mock import patch
 
-class TestBudgeterTool(unittest.TestCase):
+from tests.pg_test_helper import FakePostgresDatabase, install_missing_optional_deps
+
+install_missing_optional_deps()
+
+os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-anon-key")
+os.environ.setdefault("DATABASE_URL", "postgresql://user:pass@localhost:5432/testdb")
+
+import app as app_module
+import plaid_service as plaid
+import points
+import storage
+
+
+class TestBudgetingAndGoalsPostgres(unittest.TestCase):
     def setUp(self):
-        app.config['TESTING'] = True
-        app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
-        self.client = app.test_client()
+        self.test_db = FakePostgresDatabase()
+        self.test_store = plaid.PlaidStore(self.test_db)
 
-        with app.app_context():
-            db.create_all()
-            self.user1 = User(email="user1@example.com", password_hash="dummy")
-            self.user2 = User(email="user2@example.com", password_hash="dummy")
-            db.session.add_all([self.user1, self.user2])
-            db.session.commit()
-            self.u1_id = self.user1.id
-            self.u2_id = self.user2.id
+        self.db_patch = patch.object(app_module, "db", self.test_db)
+        self.pg_patch = patch.object(app_module, "postgres_db", self.test_db)
+        self.store_patch = patch.object(app_module, "plaid_store", self.test_store)
+        self.ready_patch = patch.object(app_module, "plaid_ready", return_value=False)
+        self.today_patch = patch.object(app_module, "today", return_value=date(2026, 12, 7))
+
+        self.db_patch.start()
+        self.pg_patch.start()
+        self.store_patch.start()
+        self.ready_patch.start()
+        self.today_patch.start()
+
+        app_module.app.config["TESTING"] = True
+        self.client = app_module.app.test_client()
+
+        self.user_1 = "user-1-uuid"
+        self.user_2 = "user-2-uuid"
 
     def tearDown(self):
-        with app.app_context():
-            db.session.remove()
-            db.drop_all()
+        self.today_patch.stop()
+        self.ready_patch.stop()
+        self.store_patch.stop()
+        self.pg_patch.stop()
+        self.db_patch.stop()
+        self.test_db.close()
 
-    def test_positive_dollar_amount_required(self):
-        """Rejects negative and zero dollar amounts."""
+    def _login(self, user_id, csrf="test-csrf-token"):
         with self.client.session_transaction() as sess:
             sess["logged_in"] = True
-            sess["user_id"] = self.u1_id
+            sess["user_id"] = user_id
+            sess["username"] = "tester"
+            sess["expires_at"] = time.time() + 3600
+            sess[app_module.CSRF_SESSION_KEY] = csrf
+        return csrf
 
-        future_date = (date.today() + timedelta(days=90)).strftime("%Y-%m-%d")
-        resp = self.client.post("/budgeting/goals/add", data={
-            "name": "Invalid Goal",
-            "amount": "-50.00",
-            "target_date": future_date
-        }, follow_redirects=True)
+    def test_create_budget_positive_amount_and_duplicate_check(self):
+        csrf = self._login(self.user_1)
 
-        with app.app_context():
-            count = BudgetGoal.query.filter_by(user_id=self.u1_id).count()
-            self.assertEqual(count, 0)
+        # Reject non-positive amount
+        self.client.post(
+            "/budgeting",
+            data={"csrf_token": csrf, "category": "Food", "limit": "-25"},
+        )
+        self.assertEqual(len(storage.list_budgets(self.test_db, self.user_1)), 0)
 
-    def test_monthly_and_biweekly_calculations(self):
-        """Verifies mathematical breakdown for monthly and bi-weekly goals."""
-        with app.app_context():
-            today = date(2026, 1, 1)
-            target = date(2026, 7, 1)  # 6 months = 181 days (~12.93 bi-weeks)
-            goal = BudgetGoal(
-                user_id=self.u1_id,
-                name="Laptop",
-                target_amount=1200.0,
-                start_date=today,
-                target_date=target
-            )
-            self.assertEqual(goal.monthly_savings_goal, 200.00)
-            self.assertAlmostEqual(goal.biweekly_savings_goal, 92.81, places=1)
+        # Create valid custom budget
+        resp = self.client.post(
+            "/budgeting",
+            data={"csrf_token": csrf, "category": "Groceries", "limit": "250.50"},
+        )
+        self.assertEqual(resp.status_code, 302)
 
-    def test_maximum_10_goals_limit(self):
-        """Ensures a user cannot exceed 10 active goals."""
-        with self.client.session_transaction() as sess:
-            sess["logged_in"] = True
-            sess["user_id"] = self.u1_id
+        # Case-insensitive duplicate rejected
+        self.client.post(
+            "/budgeting",
+            data={"csrf_token": csrf, "category": "groceries", "limit": "100"},
+        )
 
-        future = (date.today() + timedelta(days=60)).strftime("%Y-%m-%d")
-        with app.app_context():
-            for i in range(10):
-                db.session.add(BudgetGoal(
-                    user_id=self.u1_id,
-                    name=f"Goal {i}",
-                    target_amount=100.0,
-                    target_date=date.today() + timedelta(days=60)
-                ))
-            db.session.commit()
+        rows = storage.list_budgets(self.test_db, self.user_1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["category"], "Groceries")
+        self.assertAlmostEqual(rows[0]["limit"], 250.50)
 
-        # Attempt 11th goal
-        self.client.post("/budgeting/goals/add", data={
-            "name": "Goal 11",
-            "amount": "100.00",
-            "target_date": future
-        })
+    def test_budget_user_isolation(self):
+        storage.add_budget(self.test_db, self.user_2, "Secret Budget", 500.0)
 
-        with app.app_context():
-            self.assertEqual(BudgetGoal.query.filter_by(user_id=self.u1_id).count(), 10)
+        csrf = self._login(self.user_1)
+        resp = self.client.get("/budgeting")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("Secret Budget", resp.get_data(as_text=True))
 
-    def test_user_isolation(self):
-        """Ensures User 1 cannot see or delete User 2's goals."""
-        with app.app_context():
-            g2 = BudgetGoal(user_id=self.u2_id, name="Secret", target_amount=500.0, target_date=date.today() + timedelta(days=30))
-            db.session.add(g2)
-            db.session.commit()
-            g2_id = g2.id
+        # Deleting index 0 as user 1 does not touch user 2
+        self.client.post("/budgeting/remove/0", data={"csrf_token": csrf})
+        self.assertEqual(len(storage.list_budgets(self.test_db, self.user_2)), 1)
 
-        # Logged in as User 1
-        with self.client.session_transaction() as sess:
-            sess["logged_in"] = True
-            sess["user_id"] = self.u1_id
+    def test_savings_goal_lifecycle_and_points_award(self):
+        csrf = self._login(self.user_1)
+        future_date = (date(2026, 12, 7) + timedelta(days=60)).isoformat()
 
-        # Attempt to delete User 2's goal
-        self.client.post(f"/budgeting/goals/delete/{g2_id}")
+        resp = self.client.post(
+            "/goals",
+            data={
+                "csrf_token": csrf,
+                "name": "Emergency Fund",
+                "target": "300.00",
+                "deadline": future_date,
+            },
+        )
+        self.assertEqual(resp.status_code, 302)
 
-        with app.app_context():
-            # Goal must still exist
-            self.assertIsNotNone(BudgetGoal.query.get(g2_id))
+        goals = storage.list_goals(self.test_db, self.user_1)
+        self.assertEqual(len(goals), 1)
+        goal_id = goals[0]["id"]
 
-    def test_self_deletion_following_month(self):
-        """Goal stays active in month reached, self-deletes the following month."""
-        with app.app_context():
-            goal = BudgetGoal(
-                user_id=self.u1_id,
-                name="Vacation",
-                target_amount=500.0,
-                current_amount=500.0,
-                is_reached=True,
-                reached_at=date(2026, 11, 15),  # Reached in November
-                target_date=date(2026, 12, 1)
-            )
-            db.session.add(goal)
-            db.session.commit()
+        # Contribute full amount -> completes goal and awards Postgres points
+        add_resp = self.client.post(
+            f"/goals/{goal_id}/add",
+            data={"csrf_token": csrf, "amount": "300.00"},
+        )
+        self.assertEqual(add_resp.status_code, 302)
 
-            # Same month check: November 30 -> should NOT self-delete
-            self.assertFalse(goal.should_self_delete(current_date=date(2026, 11, 30)))
+        goal = storage.get_goal(self.test_db, self.user_1, goal_id)
+        self.assertAlmostEqual(goal["saved"], 300.00)
+        self.assertEqual(goal["completed_on"], "2026-12-07")
+        self.assertEqual(points.total_points_postgres(self.test_db, self.user_1), 200)
 
-            # Following month check: December 1 -> SHOULD self-delete
-            self.assertTrue(goal.should_self_delete(current_date=date(2026, 12, 1)))
+        # User 2 cannot delete User 1's goal
+        csrf2 = self._login(self.user_2, csrf="csrf-2")
+        del_other = self.client.post(
+            f"/goals/{goal_id}/delete",
+            data={"csrf_token": csrf2, "confirm": "yes"},
+        )
+        self.assertEqual(del_other.status_code, 404)
+
+        # User 1 can delete with confirmation
+        csrf = self._login(self.user_1)
+        del_own = self.client.post(
+            f"/goals/{goal_id}/delete",
+            data={"csrf_token": csrf, "confirm": "yes"},
+        )
+        self.assertEqual(del_own.status_code, 302)
+        self.assertEqual(len(storage.list_goals(self.test_db, self.user_1)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

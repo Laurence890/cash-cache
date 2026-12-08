@@ -18,47 +18,25 @@ POINTS_PER_LEVEL = 250
 STREAK_DAYS = 7
 
 
-def award(db, user, rule, period, today):
-    """Gives the rule's points once for this period. Returns True if awarded."""
-    info = RULES[rule]
-    cap = info["monthly_cap"]
-    if cap is not None:
-        month = today.strftime("%Y-%m")
-        used = db.one("SELECT count(*) AS n FROM point_awards WHERE user_key = ? AND rule = ? "
-                      "AND substr(awarded_on, 1, 7) = ?", (user, rule, month))["n"]
-        if used >= cap:
-            return False
-    _, count = db.execute(
-        "INSERT OR IGNORE INTO point_awards (user_key, rule, period, points, awarded_on) "
-        "VALUES (?, ?, ?, ?, ?)", (user, rule, period, info["points"], today.isoformat()))
-    return count > 0
-
-
-def total_points(db, user):
-    return db.one("SELECT coalesce(sum(points), 0) AS n FROM point_awards WHERE user_key = ?", (user,))["n"]
-
-
 def level_for(points):
     return 1 + points // POINTS_PER_LEVEL
 
 
-def recent_awards(db, user, limit=5):
-    rows = db.query("SELECT rule, points, awarded_on FROM point_awards WHERE user_key = ? "
-                    "ORDER BY awarded_on DESC, rowid DESC LIMIT ?", (user, limit))
-    for row in rows:
-        row["label"] = RULES.get(row["rule"], {}).get("label", "Other points")
-    return rows
-
-
-# ---- automatic rules ---------------------------------------------------
+# ---- automatic rules (PostgreSQL) --------------------------------------
 
 def record_sync_day(db, user, today):
     """Called after a successful bank sync. +100 for every 7 different days."""
-    db.execute("INSERT OR IGNORE INTO sync_days (user_key, day) VALUES (?, ?)", (user, today.isoformat()))
-    days = db.one("SELECT count(*) AS n FROM sync_days WHERE user_key = ?", (user,))["n"]
+    db.execute(
+        "INSERT INTO public.sync_days (user_key, day) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+        (user, today.isoformat()),
+    )
+    days = db.one(
+        "SELECT COUNT(*) AS n FROM public.sync_days WHERE user_key = %s",
+        (user,),
+    )["n"]
     awarded = False
     for block in range(STREAK_DAYS, days + 1, STREAK_DAYS):
-        awarded |= award(db, user, "streak", f"{block}-days", today)
+        awarded |= award_postgres(db, user, "streak", f"{block}-days", today)
     return awarded
 
 
@@ -78,23 +56,8 @@ def check_budget(db, user, budgets, transactions, today):
         return False
     spent = sum(float(t["amount"]) for t in in_month if plaid.is_expense(t))
     if spent <= limit:
-        return award(db, user, "budget", month, today)
+        return award_postgres(db, user, "budget", month, today)
     return False
-
-
-# ---- leaderboard -------------------------------------------------------
-
-def leaderboard(db, user, friends):
-    """You and your accepted friends, most points first. Equal points share a
-    rank (1, 1, 3) (TC-07.2.1). Friends see only names, points and levels."""
-    rows = []
-    for name in [user] + list(friends):
-        pts = total_points(db, name)
-        rows.append({"username": name, "points": pts, "level": level_for(pts), "is_you": name == user})
-    rows.sort(key=lambda r: (-r["points"], r["username"].lower()))
-    for i, row in enumerate(rows):
-        row["rank"] = rows[i - 1]["rank"] if i and row["points"] == rows[i - 1]["points"] else i + 1
-    return rows
 
 def award_postgres(db, user, rule, period, today):
     """Award points using Supabase PostgreSQL."""

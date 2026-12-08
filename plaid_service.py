@@ -11,8 +11,10 @@ Pieces
 """
 import logging
 import os
-from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
+import re
+import uuid
+from collections import Counter, OrderedDict, defaultdict
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -191,7 +193,7 @@ class TokenCipher:
 
 
 # ======================================================================
-# PlaidStore (local SQLite database; see storage.py for the tables)
+# PlaidStore (PostgreSQL database; see storage.py for the tables)
 # ======================================================================
 
 class PlaidStore:
@@ -204,31 +206,48 @@ class PlaidStore:
     # ---- items (one per bank login) -------------------------------------
     def save_item(self, user, item_id, access_token_enc, institution_id, institution_name):
         self.db.execute(
-            "INSERT INTO plaid_items (item_id, user_key, access_token_enc, institution_id, "
-            "institution_name, cursor, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?) "
-            "ON CONFLICT (item_id) DO UPDATE SET user_key = excluded.user_key, "
-            "access_token_enc = excluded.access_token_enc, institution_id = excluded.institution_id, "
-            "institution_name = excluded.institution_name, cursor = NULL, updated_at = excluded.updated_at",
+            "INSERT INTO public.plaid_items (item_id, user_key, access_token_enc, institution_id, "
+            "institution_name, cursor, updated_at) VALUES (%s, %s, %s, %s, %s, NULL, %s) "
+            "ON CONFLICT (item_id) DO UPDATE SET user_key = EXCLUDED.user_key, "
+            "access_token_enc = EXCLUDED.access_token_enc, institution_id = EXCLUDED.institution_id, "
+            "institution_name = EXCLUDED.institution_name, cursor = NULL, updated_at = EXCLUDED.updated_at",
             (item_id, user, access_token_enc, institution_id, institution_name, now_iso()))
 
     def get_items(self, user):
-        return self.db.query("SELECT * FROM plaid_items WHERE user_key = ? ORDER BY updated_at", (user,))
+        return self.db.query(
+            "SELECT * FROM public.plaid_items WHERE user_key = %s ORDER BY updated_at",
+            (user,),
+        )
 
     def get_item(self, user, item_id):
-        return self.db.one("SELECT * FROM plaid_items WHERE user_key = ? AND item_id = ?", (user, item_id))
+        return self.db.one(
+            "SELECT * FROM public.plaid_items WHERE user_key = %s AND item_id = %s",
+            (user, item_id),
+        )
 
     def set_cursor(self, item_id, cursor):
-        self.db.execute("UPDATE plaid_items SET cursor = ?, updated_at = ? WHERE item_id = ?",
-                        (cursor, now_iso(), item_id))
+        self.db.execute(
+            "UPDATE public.plaid_items SET cursor = %s, updated_at = %s WHERE item_id = %s",
+            (cursor, now_iso(), item_id),
+        )
 
     def delete_item(self, user, item_id):
         """Deletes the item with its accounts and transactions (SRS 12.2.4)."""
         with self.db.connect() as conn:
-            conn.execute("DELETE FROM plaid_transactions WHERE user_key = ? AND account_id IN "
-                         "(SELECT account_id FROM plaid_accounts WHERE item_id = ? AND user_key = ?)",
-                         (user, item_id, user))
-            conn.execute("DELETE FROM plaid_accounts WHERE item_id = ? AND user_key = ?", (item_id, user))
-            conn.execute("DELETE FROM plaid_items WHERE item_id = ? AND user_key = ?", (item_id, user))
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM public.plaid_transactions WHERE user_key = %s AND account_id IN "
+                    "(SELECT account_id FROM public.plaid_accounts WHERE item_id = %s AND user_key = %s)",
+                    (user, item_id, user),
+                )
+                cur.execute(
+                    "DELETE FROM public.plaid_accounts WHERE item_id = %s AND user_key = %s",
+                    (item_id, user),
+                )
+                cur.execute(
+                    "DELETE FROM public.plaid_items WHERE item_id = %s AND user_key = %s",
+                    (item_id, user),
+                )
 
     # ---- accounts ------------------------------------------------------
     def upsert_accounts(self, user, item_id, institution_name, accounts, updated):
@@ -242,54 +261,155 @@ class PlaidStore:
         ) for a in accounts]
         if rows:
             self.db.executemany(
-                "INSERT INTO plaid_accounts (account_id, item_id, user_key, institution_name, name, mask, "
+                "INSERT INTO public.plaid_accounts (account_id, item_id, user_key, institution_name, name, mask, "
                 "type, subtype, balance_current, balance_available, iso_currency_code, last_updated) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id) DO UPDATE SET "
-                "item_id = excluded.item_id, user_key = excluded.user_key, "
-                "institution_name = excluded.institution_name, name = excluded.name, mask = excluded.mask, "
-                "type = excluded.type, subtype = excluded.subtype, "
-                "balance_current = excluded.balance_current, balance_available = excluded.balance_available, "
-                "iso_currency_code = excluded.iso_currency_code, last_updated = excluded.last_updated",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (account_id) DO UPDATE SET "
+                "item_id = EXCLUDED.item_id, user_key = EXCLUDED.user_key, "
+                "institution_name = EXCLUDED.institution_name, name = EXCLUDED.name, mask = EXCLUDED.mask, "
+                "type = EXCLUDED.type, subtype = EXCLUDED.subtype, "
+                "balance_current = EXCLUDED.balance_current, balance_available = EXCLUDED.balance_available, "
+                "iso_currency_code = EXCLUDED.iso_currency_code, last_updated = EXCLUDED.last_updated",
                 rows)
 
     def get_accounts(self, user):
-        return self.db.query("SELECT * FROM plaid_accounts WHERE user_key = ? "
-                             "ORDER BY institution_name, name", (user,))
+        rows = self.db.query(
+            "SELECT * FROM public.plaid_accounts WHERE user_key = %s ORDER BY institution_name, name",
+            (user,),
+        )
+        for row in rows:
+            if row.get("balance_current") is not None:
+                row["balance_current"] = float(row["balance_current"])
+            if row.get("balance_available") is not None:
+                row["balance_available"] = float(row["balance_available"])
+        return rows
 
     # ---- transactions --------------------------------------------------
     def apply_transactions(self, user, added, modified, removed):
+        tx_list = list(added) + list(modified)
+        pending_ids = [t.get("pending_transaction_id") for t in tx_list if t.get("pending_transaction_id")]
+        inherited = {}
+        if pending_ids:
+            placeholders = ",".join("%s" for _ in pending_ids)
+            for row in self.db.query(
+                f"SELECT transaction_id, budget_category FROM public.plaid_transactions "
+                f"WHERE user_key = %s AND budget_category IS NOT NULL AND transaction_id IN ({placeholders})",
+                (user, *pending_ids),
+            ):
+                inherited[row["transaction_id"]] = row["budget_category"]
+
         rows = [(
             t["transaction_id"], t["account_id"], user, float(t["amount"]), str(t["date"]),
             t.get("name") or "", t.get("merchant_name"),
             ((t.get("personal_finance_category") or {}).get("primary")
              or ", ".join(t.get("category") or []) or None),
-            int(bool(t.get("pending"))), t.get("pending_transaction_id"),
-        ) for t in list(added) + list(modified)]
+            bool(t.get("pending")), t.get("pending_transaction_id"),
+        ) for t in tx_list]
         if rows:
             self.db.executemany(
-                "INSERT INTO plaid_transactions (transaction_id, account_id, user_key, amount, date, name, "
+                "INSERT INTO public.plaid_transactions (transaction_id, account_id, user_key, amount, date, name, "
                 "merchant_name, category, pending, pending_transaction_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (transaction_id) DO UPDATE SET "
-                "account_id = excluded.account_id, amount = excluded.amount, date = excluded.date, "
-                "name = excluded.name, merchant_name = excluded.merchant_name, "
-                "category = excluded.category, pending = excluded.pending, "
-                "pending_transaction_id = excluded.pending_transaction_id "
-                "WHERE plaid_transactions.user_key = excluded.user_key",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (transaction_id) DO UPDATE SET "
+                "account_id = EXCLUDED.account_id, amount = EXCLUDED.amount, date = EXCLUDED.date, "
+                "name = EXCLUDED.name, merchant_name = EXCLUDED.merchant_name, "
+                "category = EXCLUDED.category, pending = EXCLUDED.pending, "
+                "pending_transaction_id = EXCLUDED.pending_transaction_id "
+                "WHERE public.plaid_transactions.user_key = EXCLUDED.user_key",
                 rows)
+            carry_rows = [
+                (inherited[t["pending_transaction_id"]], user, t["transaction_id"])
+                for t in tx_list
+                if t.get("pending_transaction_id") in inherited
+            ]
+            if carry_rows:
+                self.db.executemany(
+                    "UPDATE public.plaid_transactions SET budget_category = %s "
+                    "WHERE user_key = %s AND transaction_id = %s AND budget_category IS NULL",
+                    carry_rows)
         ids = [(user, r["transaction_id"]) for r in removed if r.get("transaction_id")]
         if ids:
-            self.db.executemany("DELETE FROM plaid_transactions WHERE user_key = ? AND transaction_id = ?", ids)
+            self.db.executemany(
+                "DELETE FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s",
+                ids,
+            )
+
+    def _normalize_tx(self, row):
+        row["amount"] = float(row["amount"])
+        row["pending"] = bool(row["pending"])
+        row["is_manual"] = row.get("account_id") == "manual"
+        return row
+
+    def get_transaction(self, user, transaction_id):
+        row = self.db.one(
+            "SELECT * FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s",
+            (user, transaction_id),
+        )
+        return self._normalize_tx(row) if row is not None else None
+
+    def set_transaction_budget_category(self, user, transaction_id, budget_category):
+        """Assign or clear (None) a user-chosen budget category on a transaction."""
+        _, count = self.db.execute(
+            "UPDATE public.plaid_transactions SET budget_category = %s "
+            "WHERE user_key = %s AND transaction_id = %s",
+            (budget_category, user, transaction_id),
+        )
+        return count > 0
+
+    def set_transactions_budget_category(self, user, transaction_ids, budget_category):
+        """Assign or clear a budget category across multiple user-owned transactions."""
+        ids = [str(tx_id) for tx_id in transaction_ids if tx_id]
+        if not ids:
+            return 0
+        placeholders = ",".join("%s" for _ in ids)
+        _, count = self.db.execute(
+            f"UPDATE public.plaid_transactions SET budget_category = %s "
+            f"WHERE user_key = %s AND transaction_id IN ({placeholders})",
+            (budget_category, user, *ids),
+        )
+        return count
+
+    def assign_untagged_transactions_budget(self, user, transaction_ids, budget_category):
+        """Set budget_category only on transactions where budget_category IS NULL.
+        Never overrides user-selected budgets or explicit exclusions ('__none__').
+        """
+        ids = [str(tx_id) for tx_id in transaction_ids if tx_id]
+        if not ids:
+            return 0
+        placeholders = ",".join("%s" for _ in ids)
+        _, count = self.db.execute(
+            f"UPDATE public.plaid_transactions SET budget_category = %s "
+            f"WHERE user_key = %s AND transaction_id IN ({placeholders}) "
+            f"AND budget_category IS NULL",
+            (budget_category, user, *ids),
+        )
+        return count
+
+    def add_manual_transaction(self, user, amount, tx_date, name, category=None, budget_category=None):
+        """Insert a user-entered cash/manual expense mirroring Plaid's schema."""
+        tx_id = f"manual-{uuid.uuid4().hex}"
+        self.db.execute(
+            "INSERT INTO public.plaid_transactions (transaction_id, account_id, user_key, amount, date, "
+            "name, merchant_name, category, budget_category, pending, pending_transaction_id) "
+            "VALUES (%s, 'manual', %s, %s, %s, %s, %s, %s, %s, FALSE, NULL)",
+            (tx_id, user, round(float(amount), 2), tx_date, name, name, category, budget_category),
+        )
+        return tx_id
+
+    def delete_manual_transaction(self, user, transaction_id):
+        """Delete a user-entered manual/cash transaction (never deletes synced Plaid items)."""
+        _, count = self.db.execute(
+            "DELETE FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s AND account_id = 'manual'",
+            (user, transaction_id),
+        )
+        return count > 0
 
     def get_transactions(self, user, limit=None):
-        sql = "SELECT * FROM plaid_transactions WHERE user_key = ? ORDER BY date DESC, transaction_id"
+        sql = "SELECT * FROM public.plaid_transactions WHERE user_key = %s ORDER BY date DESC, transaction_id"
         params = (user,)
         if limit:
-            sql += " LIMIT ?"
+            sql += " LIMIT %s"
             params = (user, int(limit))
         rows = self.db.query(sql, params)
-        for row in rows:
-            row["pending"] = bool(row["pending"])
-        return rows
+        return [self._normalize_tx(row) for row in rows]
 
 
 # ======================================================================
@@ -365,6 +485,22 @@ def monthly_spending(transactions, months=6):
 # Spending insights from retrieved transactions (FR-3, FR-4, FR-8)
 # ======================================================================
 
+# Plaid-compatible categories for manual/cash expenses (key -> display label).
+MANUAL_EXPENSE_CATEGORIES = (
+    ("FOOD_AND_DRINK", "Food and Drink"),
+    ("GENERAL_MERCHANDISE", "General Merchandise / Shopping"),
+    ("TRANSPORTATION", "Transportation & Gas"),
+    ("ENTERTAINMENT", "Entertainment"),
+    ("RENT_AND_UTILITIES", "Rent & Utilities"),
+    ("GENERAL_SERVICES", "Services"),
+    ("MEDICAL", "Medical & Health"),
+    ("PERSONAL_CARE", "Personal Care & Fitness"),
+    ("TRAVEL", "Travel"),
+    ("HOME_IMPROVEMENT", "Home Improvement"),
+    ("OTHER", "Other"),
+)
+MANUAL_EXPENSE_CATEGORY_KEYS = {key for key, _ in MANUAL_EXPENSE_CATEGORIES}
+
 # Budget names people type -> words in Plaid's personal_finance_category.
 CATEGORY_ALIASES = {
     "groceries": "food", "grocery": "food", "dining": "food", "restaurants": "food",
@@ -406,11 +542,269 @@ def is_expense(t):
             and is_spending_category(t.get("category")))
 
 
+EXCLUDED_BUDGET_VALUE = "__none__"
+
+
+def transaction_matches_budget(t, budget_category):
+    """Manual budget_category assignment overrides Plaid category keyword matching.
+    EXCLUDED_BUDGET_VALUE ('__none__') explicitly removes the transaction from all budgets.
+    """
+    assigned = t.get("budget_category")
+    if assigned == EXCLUDED_BUDGET_VALUE:
+        return False
+    if assigned:
+        return assigned.strip().lower() == str(budget_category).strip().lower()
+    return category_matches(budget_category, t.get("category"))
+
+
+UNTAGGED_FILTER = "__untagged__"
+TX_TYPE_FILTERS = (
+    ("expense", "Expenses"),
+    ("income", "Income & Transfers"),
+    ("manual", "Cash / Manual"),
+    ("pending", "Pending"),
+)
+TX_TYPE_FILTER_KEYS = {key for key, _ in TX_TYPE_FILTERS}
+
+
+def matching_budgets(t, budgets):
+    """Return budget category names that transaction `t` counts toward."""
+    if not is_expense(t):
+        return []
+    return [
+        b["category"] for b in budgets
+        if transaction_matches_budget(t, b["category"])
+    ]
+
+
+def transaction_matches_type(t, type_key):
+    """Check whether transaction `t` matches a transaction type filter key."""
+    if type_key == "expense":
+        return is_expense(t)
+    if type_key == "income":
+        return float(t["amount"]) < 0 or (
+            not t.get("pending") and not is_spending_category(t.get("category"))
+        )
+    if type_key == "manual":
+        return bool(t.get("is_manual") or t.get("account_id") == "manual")
+    if type_key == "pending":
+        return bool(t.get("pending"))
+    return False
+
+
+def filter_transactions(transactions, budgets, selected_budgets=(), selected_types=()):
+    """Filter transactions by budget membership (plus untagged) and transaction type.
+
+    Within each group, multiple checked filters are combined with OR.
+    Across groups (budgets and types), filters are combined with AND.
+    When neither group has any filter selected, all transactions are returned.
+    """
+    valid_budgets = {b["category"].lower() for b in budgets}
+    budget_keys = set()
+    include_untagged = False
+    for val in selected_budgets:
+        cleaned = str(val or "").strip()
+        if cleaned == UNTAGGED_FILTER:
+            include_untagged = True
+        elif cleaned.lower() in valid_budgets:
+            budget_keys.add(cleaned.lower())
+
+    type_keys = {str(v or "").strip().lower() for v in selected_types} & TX_TYPE_FILTER_KEYS
+
+    if not budget_keys and not include_untagged and not type_keys:
+        return list(transactions)
+
+    filtered = []
+    for t in transactions:
+        if type_keys and not any(transaction_matches_type(t, k) for k in type_keys):
+            continue
+        if budget_keys or include_untagged:
+            matched_lower = {cat.lower() for cat in matching_budgets(t, budgets)}
+            matches_budget = bool(matched_lower & budget_keys)
+            matches_untagged = include_untagged and not matched_lower
+            if not (matches_budget or matches_untagged):
+                continue
+        filtered.append(t)
+    return filtered
+
+
+_PROCESSOR_PREFIX_RE = re.compile(r"^(?:sq\s*\*|tst\s*\*|paypal\s*\*|sp\s+|pos\s+|ach\s+|debit\s+)", re.IGNORECASE)
+_STORE_NUM_RE = re.compile(r"(?:#\s*\d+|\b\d+\b)")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+_SOURCE_STOP_WORDS = {
+    "the", "and", "for", "inc", "llc", "corp", "ltd", "co", "com", "net", "org", "www",
+    "store", "shop", "market", "pos", "ach", "debit", "credit", "card", "payment", "purchase",
+}
+
+
+def _normalize_source(text):
+    """Normalize a merchant/description string by removing processor prefixes, store IDs, and punctuation."""
+    s = str(text or "").strip().lower()
+    s = _PROCESSOR_PREFIX_RE.sub("", s)
+    s = s.replace("'", "").replace("\u2019", "")
+    s = _STORE_NUM_RE.sub(" ", s)
+    s = _NON_ALNUM_RE.sub(" ", s)
+    return " ".join(s.split())
+
+
+def _source_tokens(text):
+    norm = _normalize_source(text)
+    return {w for w in norm.split() if len(w) >= 2 and w not in _SOURCE_STOP_WORDS}
+
+
+def is_similar_source(tx_a, tx_b):
+    """Return True when two transactions appear to come from the same or similar merchant/source."""
+    merch_a = _normalize_source(tx_a.get("merchant_name"))
+    merch_b = _normalize_source(tx_b.get("merchant_name"))
+    if merch_a and merch_b and merch_a == merch_b:
+        return True
+
+    src_a = _normalize_source(tx_a.get("merchant_name") or tx_a.get("name"))
+    src_b = _normalize_source(tx_b.get("merchant_name") or tx_b.get("name"))
+    if not src_a or not src_b:
+        return False
+    if src_a == src_b:
+        return True
+
+    tokens_a = _source_tokens(src_a)
+    tokens_b = _source_tokens(src_b)
+    if not tokens_a or not tokens_b:
+        return False
+
+    shared = tokens_a & tokens_b
+    if not shared:
+        return False
+
+    shorter, longer = (tokens_a, tokens_b) if len(tokens_a) <= len(tokens_b) else (tokens_b, tokens_a)
+    if shorter <= longer:
+        return True
+
+    union_len = len(tokens_a | tokens_b)
+    return len(shared) >= 2 or (len(shared) / union_len) >= 0.5
+
+
+def find_similar_transactions(reference_tx, transactions, budget_category, limit=25):
+    """Find unassigned posted expense transactions from a similar source."""
+    if not reference_tx or not budget_category:
+        return []
+    ref_id = reference_tx.get("transaction_id")
+    matches = []
+    for candidate in transactions:
+        if candidate.get("transaction_id") == ref_id:
+            continue
+        if candidate.get("budget_category"):
+            continue
+        if not is_expense(candidate):
+            continue
+        if is_similar_source(reference_tx, candidate):
+            matches.append(candidate)
+            if len(matches) >= limit:
+                break
+    return matches
+
+
+def _classify_recurrence_interval(days):
+    """Map an interval in days between consecutive charges to a cadence, or None."""
+    if 6 <= days <= 8:
+        return "weekly"
+    if 13 <= days <= 16:
+        return "biweekly"
+    if 26 <= days <= 35:
+        return "monthly"
+    return None
+
+
+def _infer_bill_category(name, plaid_category):
+    """Map a Plaid category or merchant name to a key in storage.BILL_CATEGORIES."""
+    text = f"{name or ''} {plaid_category or ''}".lower()
+    if any(k in text for k in ("rent", "mortgage", "housing")):
+        return "housing"
+    if any(k in text for k in ("phone", "wireless", "internet", "telecom", "verizon", "at&t", "tmobile", "t-mobile", "comcast", "spectrum", "xfinity")):
+        return "phone_internet"
+    if any(k in text for k in ("utilities", "electric", "water", "power", "sewer", "pg&e", "edison", "gas bill")):
+        return "utilities"
+    if any(k in text for k in ("insurance", "geico", "progressive", "state farm", "allstate")):
+        return "insurance"
+    if any(k in text for k in ("loan", "student", "auto loan")):
+        return "loan"
+    if any(k in text for k in ("subscription", "entertainment", "netflix", "spotify", "hulu", "disney", "icloud", "apple", "gym", "fitness", "membership")):
+        return "subscription"
+    return "other"
+
+
+def detect_recurring_expenses(transactions):
+    """Detect recurring expenses across months or within the same month.
+
+    Groups posted expense transactions by normalized merchant/source, checks for a
+    repeating weekly (6-8d), biweekly (13-16d), or monthly (26-35d) cadence and
+    consistent charge amounts, and returns one summary dict per recurring source
+    with `due_date` set to the most recent date paid.
+    """
+    grouped = defaultdict(list)
+    for t in transactions:
+        if not is_expense(t):
+            continue
+        source_key = _normalize_source(t.get("merchant_name") or t.get("name"))
+        if not source_key:
+            continue
+        try:
+            tx_date = date.fromisoformat(str(t["date"])[:10])
+        except ValueError:
+            continue
+        grouped[source_key].append((tx_date, t))
+
+    detected = []
+    for source_key, items in grouped.items():
+        items.sort(key=lambda pair: (pair[0], str(pair[1].get("transaction_id") or "")))
+        distinct_dates = sorted({d for d, _ in items})
+        if len(distinct_dates) < 2:
+            continue
+
+        cadences = [
+            _classify_recurrence_interval((distinct_dates[i] - distinct_dates[i - 1]).days)
+            for i in range(1, len(distinct_dates))
+        ]
+        valid_cadences = [c for c in cadences if c is not None]
+        if not valid_cadences or cadences[-1] is None:
+            continue
+
+        top_cadence, top_count = Counter(valid_cadences).most_common(1)[0]
+        if top_count < len(cadences) / 2:
+            continue
+        frequency = cadences[-1] if cadences[-1] == top_cadence else top_cadence
+
+        txs = [t for _, t in items]
+        amounts = sorted(float(t["amount"]) for t in txs)
+        median_amt = amounts[len(amounts) // 2]
+        latest = txs[-1]
+        cat_upper = str(latest.get("category") or "").upper()
+        if "UTILITIES" in cat_upper or "RENT" in cat_upper:
+            tolerance = max(5.0, median_amt * 0.25)
+        else:
+            tolerance = max(2.0, median_amt * 0.15)
+        if any(abs(float(t["amount"]) - median_amt) > tolerance for t in txs):
+            continue
+
+        display_name = str(latest.get("merchant_name") or latest.get("name") or source_key).strip()[:100]
+        detected.append({
+            "source_key": source_key,
+            "name": display_name,
+            "cost": round(float(latest["amount"]), 2),
+            "due_date": items[-1][0].isoformat(),
+            "frequency": frequency,
+            "category": _infer_bill_category(display_name, latest.get("category")),
+            "transaction_ids": [t["transaction_id"] for t in txs],
+        })
+
+    detected.sort(key=lambda item: (item["due_date"], item["name"].lower()))
+    return detected
+
+
 def spending_in_month(transactions, month, category=None):
     """Posted expenses in a YYYY-MM month, optionally only one budget category."""
     return round(sum(float(t["amount"]) for t in transactions
                      if is_expense(t) and str(t["date"]).startswith(month)
-                     and (category is None or category_matches(category, t.get("category")))), 2)
+                     and (category is None or transaction_matches_budget(t, category))), 2)
 
 
 def compare_months(transactions, today):
