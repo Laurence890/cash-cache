@@ -4,18 +4,18 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Ca$h Cache | Register</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+    <link rel="stylesheet" href="{{ asset('style.css') }}">
     <script src="https://unpkg.com/lucide@latest"></script>
 </head>
 <body class="login-page">
-    <div class="login-card">
-        <div class="register-brand">
-            <i data-lucide="piggy-bank"></i>
-            <h1>Ca$h Cache</h1>
+    <main class="login-card">
+        <div class="login-hero">
+            <h1><img class="brand-logo brand-logo-lg" src="{{ asset('logo-lg.png') }}" alt="Ca$h Cache" width="1200" height="420"></h1>
         </div>
+        <div class="login-body">
 
         <h2>Create an Account</h2>
-        <p>Start managing your finances today.</p>
 
         {% if error %}
         <p class="error-message">{{ error }}</p>
@@ -26,21 +26,22 @@
         {% endif %}
 
         <form method="POST" action="{{ url_for('register') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <label for="username">Username</label>
             <input type="text" id="username" name="username"
-                   placeholder="Choose a username" required>
+                   placeholder="Choose a username" autocomplete="username" required>
 
             <label for="email">Email Address</label>
             <input type="email" id="email" name="email"
-                   placeholder="Enter your email" required>
+                   placeholder="Enter your email" autocomplete="email" required>
 
             <label for="password">Password</label>
             <input type="password" id="password" name="password"
-                   placeholder="Create a password" required>
+                   placeholder="At least 6 characters" autocomplete="new-password" required>
 
             <label for="confirm_password">Confirm Password</label>
             <input type="password" id="confirm_password" name="confirm_password"
-                   placeholder="Confirm your password" required>
+                   placeholder="Confirm your password" autocomplete="new-password" required>
 
             <button type="submit">Create Account</button>
         </form>
@@ -49,7 +50,9 @@
             Already have an account?
             <a href="{{ url_for('login') }}">Log In</a>
         </p>
-    </div>
+        </div>
+    </main>
+    <footer class="login-footer"><i data-lucide="shield-check"></i> Read-only bank access through Plaid. We never move your money.</footer>
 
     <script>
         lucide.createIcons();

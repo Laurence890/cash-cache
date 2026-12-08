@@ -1,5 +1,7 @@
 Flask
-matplotlib
 gunicorn
 supabase
 python-dotenv
+httpx
+cryptography
+Psycopg2

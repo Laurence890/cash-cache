@@ -1,441 +1,520 @@
-from datetime import date, datetime, timezone, timedelta
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify, flash
 import calendar
-from dbm import error
+import importlib.util
+import math
 import os
-import uuid
-
-from flask import Flask, render_template, render_template_string, request, jsonify, redirect, url_for, flash, session  # type: ignore[reportMissingImports]
-from flask_api import FlaskAPI, status
-from flask_api.exceptions import APIException
-
-import matplotlib  # type: ignore[reportMissingModuleSource]
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # type: ignore[reportMissingModuleSource]
-from argon2.exceptions import VerifyMismatchError
-
-from sqlalchemy import or_
-from sqlalchemy.exc import IntegrityError
-
-import plaid
-from plaid.model.link_token_create_request import LinkTokenCreateRequest
-from plaid.model.link_token_create_request_user import LinkTokenCreateRequest_User
-from plaid.model.products import Products
-from plaid.model.country_code import CountryCode
-from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
-
+import re
+import secrets
+import threading
+import time
+import unicodedata
+from collections import defaultdict, deque
+from datetime import date, timedelta
 from dotenv import load_dotenv
+from werkzeug.security import check_password_hash, generate_password_hash
 from supabase import create_client
+from supabase.client import ClientOptions
 
-# Import database tools and models from the other files
-from extensions import db, ph, plaid_client
-from models import User, UserProfile, BudgetGoal
+import charts
+import plaid_service as plaid
+import points
+import storage
 
+# ---------------------------------------------------------------------------
+# Supabase Authentication
+# ---------------------------------------------------------------------------
 
 load_dotenv()
 
-supabase_url = os.environ["SUPABASE_URL"]
-supabase_key = os.environ["SUPABASE_KEY"]
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 
-supabase = create_client(supabase_url, supabase_key)
+
+def get_supabase_client():
+    return create_client(
+        SUPABASE_URL,
+        SUPABASE_KEY,
+        options=ClientOptions(
+            persist_session=False,
+            auto_refresh_token=False
+        )
+    )
 
 app = Flask(__name__)
-app.secret_key = "temporary-development-secret-change-me"
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///app.db'
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-# CRUCIAL: Set a secret key. In production, use an environment variable.
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'a_very_secret_and_complex_random_string_12345')
-app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
-app.config['SESSION_REFRESH_EACH_REQUEST'] = True
 
-resend.api_key = os.environ.get("RESEND_API_KEY")
+# Session cookies are signed with FLASK_SECRET_KEY. Without one, a random key is
+# used, so nobody can forge a session, but everyone is logged out on restart.
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",  # browsers don't send it on cross-site POSTs (CSRF)
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1",  # set to 1 behind HTTPS
+)
+if not os.environ.get("FLASK_SECRET_KEY"):
+    app.logger.warning("FLASK_SECRET_KEY is not set; sessions will end when the server restarts.")
 
-db.init_app(app)
+# ---------------------------------------------------------------------------
+# Database (SQLite file, see storage.py) and Plaid. Plaid pieces are None until
+# their env vars are set, and the app runs without them (TC-09.0.4).
+# ---------------------------------------------------------------------------
+db = storage.Database.from_env()               # CASHCACHE_DB
+plaid_client = plaid.PlaidClient.from_env()   # PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV
+plaid_cipher = plaid.TokenCipher.from_env()   # PLAID_TOKEN_KEY
+plaid_store = plaid.PlaidStore(db)
+postgres_db = storage.PostgresDatabase.from_env() #postgres database connection
 
-def _create_user(email, password, username, first_name="", last_name=""):
-    user = User(
-        email=email,
-        password_hash=ph.hash(password)
-    )
-    profile = UserProfile(
-        username=username,
-        user=user,
-        first_name=first_name,
-        last_name=last_name
-    )
-
-    db.session.add(user)
-    db.session.add(profile)
-    db.session.commit()
-    return user
-
-def _send_verification_email(user):
-    token = uuid.uuid4().hex
-    user.verification_token = token
-    user.token_expiry = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=24)
-    db.session.commit()
-    verification_url = f"" + f"verify-email?token={user.verification_token}"
-    try:
-        resend.Emails.send({
-            "from": "onboarding@resend.dev", # Or your verified domain
-            "to": user.email,
-            "subject": "Verify your email address",
-            "html": f"<p>Welcome! Please verify your email by clicking <a href='{verification_url}'>here</a>.</p>"
-        })
-    except Exception as e:
-        return jsonify({"error": "Failed to send email"}), 500
-    return jsonify({"message": "User registered. Please check your email to verify."}), 201
+def plaid_ready():
+    return bool(plaid_client and plaid_cipher and plaid_store)
 
 
-with app.app_context():
-    db.create_all()
-    TEST_EMAIL = "cash@gmail.com"
-    TEST_USERNAME = "cash"
-    TEST_PASSWORD = "cash"
-    seed_check = User.query.filter_by(email=TEST_EMAIL).first()
+def current_user_key():
+    """Return the authenticated user's Supabase UUID."""
 
-    if not seed_check:
-        print("🌱 Seeding database with default test user...")
+    return session.get("user_id")
+
+
+def today():
+    """Today's date (one place, so tests can pin it)."""
+    return date.today()
+
+
+@app.context_processor
+def asset_helpers():
+    """asset('style.css') -> /static/style.css?v=<last change>, so browsers
+    fetch a stylesheet again as soon as it changes instead of using an old copy."""
+    def asset(filename):
         try:
-            _create_user(
-                email=TEST_EMAIL,
-                password=TEST_PASSWORD,
-                username=TEST_USERNAME,
-                first_name="Cash",
-                last_name="Cache"
-            )
-            print("✅ Default test user created successfully!")
-            
-        except Exception as e:
-            db.session.rollback()
-            print(f"❌ Failed to seed automatic test user: {e}")
+            version = int(os.path.getmtime(os.path.join(app.static_folder, filename)))
+        except OSError:
+            version = 0
+        return url_for("static", filename=filename, v=version)
+    return {"asset": asset}
 
-subscriptions_data = [
-    {
-        "name": "Netflix",
-        "cost": 15.49,
-        "billing_date": "Renews October 15",
-        "color": "netflix-card"
-    },
-    {
-        "name": "Spotify",
-        "cost": 11.99,
-        "billing_date": "Renews October 18",
-        "color": "spotify-card"
-    },
-    {
-        "name": "iCloud+",
-        "cost": 2.99,
-        "billing_date": "Renews October 20",
-        "color": "icloud-card"
-    },
-    {
-        "name": "Gym Membership",
-        "cost": 44.49,
-        "billing_date": "Renews October 25",
-        "color": "gym-card"
+
+@app.template_filter("category_label")
+def category_label(value):
+    """'FOOD_AND_DRINK' -> 'Food and Drink'."""
+    if not value:
+        return "Uncategorized"
+    small = {"and", "or", "of", "the"}
+    words = str(value).replace("_", " ").lower().split()
+    return " ".join(w if w in small and i else w.capitalize() for i, w in enumerate(words))
+
+
+@app.template_filter("nice_date")
+def nice_date(value):
+    """'2026-12-04' -> 'Dec 4, 2026' (left as-is if it isn't a date)."""
+    try:
+        d = value if isinstance(value, date) else date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return value
+    return f"{d.strftime('%b')} {d.day}, {d.year}"
+
+
+# ---------------------------------------------------------------------------
+# Account rules (TC-04.0.x)
+# ---------------------------------------------------------------------------
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MIN_PASSWORD_LENGTH = 6
+MAX_PASSWORD_BYTES = 72  # keeps the old bcrypt-compatible limit (TC-04.0.2)
+
+# Checked against when a login names an unknown user, so a wrong username takes
+# as long as a wrong password and doesn't reveal which accounts exist.
+DUMMY_HASH = generate_password_hash(secrets.token_hex(16))
+
+
+def get_dev_account():
+    """Optional local test account (TC-04.2.2: no plaintext password in code).
+
+    Enabled only when these environment variables are set (e.g. in .env):
+      DEV_LOGIN_USERNAME, DEV_LOGIN_EMAIL, DEV_LOGIN_PASSWORD_HASH
+    The hash comes from werkzeug.security.generate_password_hash().
+    """
+    password_hash = os.environ.get("DEV_LOGIN_PASSWORD_HASH")
+    if not password_hash:
+        return None
+    return {
+        "username": os.environ.get("DEV_LOGIN_USERNAME", ""),
+        "email": os.environ.get("DEV_LOGIN_EMAIL", "").lower(),
+        "password_hash": password_hash,
     }
-]
+
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting (TC-04.1.2, TC-04.1.3)
+# ---------------------------------------------------------------------------
+class RateLimiter:
+    """Allows `limit` hits per key within a sliding window of `window` seconds."""
+
+    def __init__(self, limit, window):
+        self.limit = limit
+        self.window = window
+        self._hits = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _recent(self, key, now):
+        hits = self._hits[key]
+        while hits and now - hits[0] >= self.window:
+            hits.popleft()
+        return hits
+
+    def is_limited(self, key):
+        with self._lock:
+            return len(self._recent(key, time.monotonic())) >= self.limit
+
+    def hit(self, key):
+        with self._lock:
+            now = time.monotonic()
+            self._recent(key, now).append(now)
+
+    def try_hit(self, key):
+        """Record an attempt and return True, or return False if over the limit.
+        Checking and recording in one locked step stops parallel requests from
+        all slipping through before any of them is counted."""
+        with self._lock:
+            now = time.monotonic()
+            hits = self._recent(key, now)
+            if len(hits) >= self.limit:
+                return False
+            hits.append(now)
+            return True
+
+    def retry_after(self, key):
+        """Seconds until the next attempt is allowed."""
+        with self._lock:
+            hits = self._recent(key, time.monotonic())
+            if len(hits) < self.limit:
+                return 0
+            return max(1, int(self.window - (time.monotonic() - hits[0])))
+
+    def reset(self, key=None):
+        with self._lock:
+            if key is None:
+                self._hits.clear()
+            else:
+                self._hits.pop(key, None)
+
+
+login_limiter = RateLimiter(limit=5, window=15 * 60)      # 5 failed logins / 15 min
+register_limiter = RateLimiter(limit=10, window=60 * 60)  # 10 sign-up attempts / hour
+
+
+def client_ip():
+    return request.remote_addr or "unknown"
+
+
+def wait_message(seconds):
+    minutes = max(1, round(seconds / 60))
+    return f"{minutes} minute{'s' if minutes != 1 else ''}"
+
+# Pages anyone can open. Everything else needs a login (TC-04.2.6, SRS 12.3.3).
+PUBLIC_ENDPOINTS = {"login", "register", "logout", "static"}
+
 
 @app.before_request
 def require_login():
-    protected_pages = ["home", "subscriptions", "budgeting", "reminders", "social"]
+    if request.endpoint is None or request.endpoint in PUBLIC_ENDPOINTS:
+        return None
 
-    if request.endpoint in protected_pages:
-        if not session.get("logged_in"):
-            return redirect(url_for("login"))
+    if not session.get("logged_in") or not session.get("user_id"):
+        session.clear()
+        return redirect(url_for("login"))
 
-@app.route('/register', methods=['GET', 'POST'])
-def register():
-    data = request.form
-    if request.method == "POST":
-        username = data.get('username', '').strip()
-        email = data.get('email', '').strip().lower()
-        password = data.get('password')
+    expires_at = session.get("expires_at")
 
-        # Basic input validation
-        if not username or not email or not password:
-            flash("All fields are required.", "error")
-            return render_template('register.html')
-        
-        if (
-            len(password) < 8
-            or not any(character.islower() for character in password)
-            or not any(character.isupper() for character in password)
-            or not any(
-                not character.isalnum() and not character.isspace()
-                for character in password
-            )
-        ):
-            flash(
-                "Password must be at least 8 characters long and include at least "
-                "one lowercase letter, one uppercase letter, and one special character.",
-                "error"
-            )
-            return render_template('register.html')
+    if not expires_at or time.time() >= expires_at:
+        session.clear()
+        return redirect(url_for("login"))
 
-        try:
-            existing_user = User.query.filter_by(email=email).first()
-            if existing_user:
-                flash("That email address is already registered.", "error")
-                return render_template('register.html')
 
-            existing_profile = UserProfile.query.filter_by(username=username).first()
-            if existing_profile:
-                flash("That username is already taken.", "error")
-                return render_template('register.html')
+# ---------------------------------------------------------------------------
+# CSRF protection (TC-08.1.2). Every POST must carry the session's token, as a
+# hidden csrf_token form field or an X-CSRF-Token header (the Plaid fetch calls).
+# A page on another site can't read the token, so it can't forge a request.
+# ---------------------------------------------------------------------------
+CSRF_SESSION_KEY = "_csrf_token"
+CSRF_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
-            _create_user(email=email, password=password, username=username)
 
-            flash("Registration successful! Please log in.", "success")
-            return redirect(url_for('login'))
+def csrf_token():
+    token = session.get(CSRF_SESSION_KEY)
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session[CSRF_SESSION_KEY] = token
+    return token
 
-        except IntegrityError:
-            db.session.rollback()
-            flash("A database conflict occurred. Please try a different username or email.", "error")
-            return render_template('register.html')
 
-        except Exception as e:
-            db.session.rollback()
-            print(f"DATABASE ERROR ON REGISTRATION: {e}")
-            flash("An unexpected error occurred on our end. Please try again later.", "error")
-            return render_template('register.html'), 500
+app.jinja_env.globals["csrf_token"] = csrf_token
 
-    return render_template('register.html')
 
-@app.route('/send-verification', methods=['POST'])
-def send_verification():
-    email = request.form.get('email', '').strip()
-    user = User.query.filter_by(email=email).first()
+@app.before_request
+def check_csrf():
+    if request.method in CSRF_SAFE_METHODS:
+        return None
+    expected = session.get(CSRF_SESSION_KEY)
+    sent = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token") or ""
+    if expected and secrets.compare_digest(sent, expected):
+        return None
+    app.logger.warning("Rejected %s %s: missing or wrong CSRF token", request.method, request.path)
+    if request.is_json or request.path.startswith("/plaid/"):
+        return jsonify(error="This page expired. Reload it and try again."), 400
+    return render_template("csrf_error.html"), 400
 
-    if not user:
-        return jsonify({"message": "If that email exists, a new link has been sent."}), 200
 
-    if user.is_verified:
-        return jsonify({"error": "This account is already verified."}), 400
 
-    user.verification_token = uuid.uuid4().hex
-    db.session.commit()
+def authenticate(username_or_email, password):
+    """Authenticate using a username or email through Supabase Auth."""
+
+    if not username_or_email or not password:
+        return None
+
+    identifier = username_or_email.strip()
 
     try:
-        _send_verification_email(user)
-        return jsonify({"message": "If that email exists, a new link has been sent."}), 200
-    except Exception as e:
-        return jsonify({"error": "Failed to send email"}), 500
+        profile = None
 
-@app.route('/verify-email', methods=['GET'])
-def verify_email():
-    token = request.args.get('token')
+        # If the user entered an email
+        if "@" in identifier:
+            email = identifier.lower()
 
-    if not token:
-        flash("Invalid verification token.", "error")
-        return redirect(url_for('login'))
+            if not EMAIL_PATTERN.match(email):
+                return None
 
-    user = User.query.filter_by(verification_token=token).first()
-    if not user:
-        flash("Invalid verification token.", "error")
-        return redirect(url_for('login'))
+        # If the user entered a username
+        else:
+            profile = storage.find_postgres_user_by_username(
+                postgres_db,
+                identifier
+            )
 
-    if user.is_verified:
-        flash("Email is already verified.", "error")
-        #return redirect(f"{FRONTEND_URL}/login?msg=already_verified")
-        return redirect(url_for('login'))
+            if profile is None:
+                return None
 
-    current_time = datetime.now(timezone.utc).replace(tzinfo=None)
-    if user.token_expiry < current_time:
-        flash("Verification token has expired.", "error")
-        #return redirect(f"{FRONTEND_URL}/verify-expired?email={user.email}")
-        return redirect(url_for('login'))
+            email = profile["email"]
 
-    user.is_verified = True
-    user.verification_token = None
-    user.token_expiry = None
-    db.session.commit()
+        # Authenticate through Supabase Auth
+        client = get_supabase_client()
 
-    flash("Email verified successfully!", "success")
-    #return redirect(f"{FRONTEND_URL}/verify-success")
-    return redirect(url_for('login'))
+        response = client.auth.sign_in_with_password({
+            "email": email,
+            "password": password
+        })
+
+        if response.user is None or response.session is None:
+            return None
+
+        user = response.user
+
+        # Verify that the authenticated UUID matches the profile
+        if profile is not None:
+            if str(profile["id"]) != str(user.id):
+                return None
+
+        # Retrieve the username from the profiles table
+        verified_profile = postgres_db.one(
+            """
+            SELECT username
+            FROM public.profiles
+            WHERE id = %s
+            """,
+            (str(user.id),)
+        )
+
+        metadata = user.user_metadata or {}
+
+        username = (
+            verified_profile["username"]
+            if verified_profile
+            else metadata.get("username") or user.email
+        )
+
+        return {
+            "username": username,
+            "user_id": str(user.id),
+            "email": user.email,
+            "expires_at": response.session.expires_at
+        }
+
+    except Exception as exc:
+        app.logger.warning(
+            "Authentication failed: %s",
+            type(exc).__name__
+        )
+
+        return None
+
+
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     error = ""
 
     if request.method == "POST":
+        ip = client_ip()
 
-        username_or_email = request.form.get("username_or_email", "").strip()
-        email = request.form.get('email')
+        if not login_limiter.try_hit(ip):
+            error = (
+                "Too many failed login attempts. Please try again in "
+                f"{wait_message(login_limiter.retry_after(ip))}."
+            )
+
+            return render_template(
+                "login.html",
+                error=error
+            ), 429
+
+        username_or_email = request.form.get(
+            "username_or_email", ""
+        ).strip()
+
         password = request.form.get("password", "")
 
-        generic_error = "Invalid username or password"
+        user = authenticate(username_or_email, password)
 
-        try:
-            user = User.query.filter(or_(
-                User.email == username_or_email,
-                UserProfile.username == username_or_email)
-                ).join(UserProfile).first()
-
-            if not user:
-                # Run dummy verification to prevent timing attacks
-                try:
-                    ph.verify("$argon2id$v=19$m=65536,t=3,p=4$dummyhashdummyhash$dummyhash", password)
-                except VerifyMismatchError:
-                    pass
-                flash(generic_error, "error") # Sends error message to the HTML page
-                return render_template('login.html') # Reload page with the error
-
-            ph.verify(user.password_hash, password)
-            
-            if not user.is_active:
-                flash("This account has been deactivated.", "error")
-                return render_template('login.html') 
+        if user:
+            login_limiter.reset(ip)
 
             session.clear()
-            session.permanent = True 
-            session['user_id'] = user.id
-            flash("Welcome back!", "success")
+
+            session["logged_in"] = True
+            session["username"] = user["username"]
+            session["user_id"] = user["user_id"]
+            session["email"] = user["email"]
+            session["expires_at"] = user["expires_at"]
+
             return redirect(url_for("home"))
-            
-        except VerifyMismatchError:
-            flash(generic_error, "error")
-            return render_template('login.html')
 
-        except Exception as e:
-            print(f"DATABASE ERROR ON LOGIN: {e}") 
-            
-            flash("An unexpected internal server error occurred. Please try again later.", "error")
-            return render_template('login.html'), 500
-        
-    # If GET request, display the clean login screen
-    return render_template('login.html', error=error)
- 
-@app.route("/auth/verify-email-success/<int:user_id>", methods=["GET"])
-def verify_email_and_trigger_plaid(user_id):
+        error = "Invalid username/email or password."
 
-    try:
-        # 1. Prepare request details for Plaid
-        plaid_request = LinkTokenCreateRequest(
-            products=[Products('auth'), Products('transactions')],
-            client_name="College Project Web App",
-            country_codes=[CountryCode('US')],
-            language='en',
-            user=LinkTokenCreateRequest_User(
-                client_user_id=str(user_id) # Plaid needs a unique string identifier
-            )
-        )
-        
-        # 2. Generate the short-lived Link Token
-        response = plaid_client.link_token_create(plaid_request)
-        link_token = response['link_token']
-        
-        # 3. Use render_template_string to inject the link token cleanly into our test DOM
-        html_template = """
-        <!DOCTYPE html>
-        <html>
-        <head><title>Plaid Test Interface</title></head>
-        <body style="font-family: Arial, sans-serif; padding: 50px; text-align: center;">
-            <h2>🎉 Email Verified Successfully!</h2>
-            <p>Test Plaid backend integration before the front-end pages are built.</p>
-            <button id="link-button" style="padding: 12px 24px; font-size: 16px; cursor: pointer; background:#00c08b; color:white; border:none; border-radius:5px;">
-                Link Mock Bank Account
-            </button>
+    return render_template("login.html", error=error)
 
-            <script src="https://plaid.com"></script>
-            <script>
-                const handler = Plaid.create({
-                    token: '{{ link_token }}',
-                    onSuccess: (public_token, metadata) => {
-                        // Automatically push the public token back to your Flask backend
-                        fetch('/api/plaid/exchange', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ 
-                                public_token: public_token,
-                                user_id: {{ user_id }}
-                            })
-                        })
-                        .then(res => res.json())
-                        .then(data => alert('Success! Plaid Access Token saved to database.'))
-                        .catch(err => alert('Error executing backend token exchange.'));
-                    },
-                    onExit: (err, metadata) => { if (err != null) console.error(err); }
-                });
+# ---------------------------------------------------------------------------
+# Shared page data
+# ---------------------------------------------------------------------------
 
-                document.getElementById('link-button').onclick = () => handler.open();
-            </script>
-        </body>
-        </html>
-        """
-        return render_template_string(html_template, link_token=link_token, user_id=user_id)
+def budget_rows(user, transactions):
+    """The user's budgets with 'spent' filled in. With a linked bank, spent is
+    this month's expenses in the matching category (FR-8, TC-09.7.7)."""
+    rows = storage.list_budgets(db, user)
+    from_bank = bool(transactions)
+    month = today().strftime("%Y-%m")
+    for row in rows:
+        if from_bank:
+            row["spent"] = plaid.spending_in_month(transactions, month, row["category"])
+        row["percentage"] = min(row["spent"] / row["limit"] * 100, 100) if row["limit"] else 0
+    return rows, from_bank
 
-    except plaid.ApiException as e:
-        return jsonify({"error": f"Plaid Link Generation Failed: {e.body}"}), 400
 
-@app.route("/api/plaid/exchange", methods=["POST"])
-def exchange_public_token():
-    """
-    Receives public_token from client, requests permanent access_token 
-    from Plaid, and commits it into the database via Flask-SQLAlchemy.
-    """
-    data = request.get_json()
-    public_token = data.get("public_token")
-    user_id = data.get("user_id")
+def budget_totals(rows):
+    total_limit = sum(r["limit"] for r in rows)
+    total_spent = sum(r["spent"] for r in rows)
+    return total_limit, total_spent, total_limit - total_spent
 
-    if not public_token or not user_id:
-        return jsonify({"error": "Missing payload fields"}), 400
 
-    try:
-        # 1. Trade the public token for the permanent access token
-        exchange_request = ItemPublicTokenExchangeRequest(public_token=public_token)
-        exchange_response = plaid_client.item_public_token_exchange(exchange_request)
-        
-        access_token = exchange_response['access_token']
-        item_id = exchange_response['item_id']
-        
-        # 2. Update your database using standard Flask-SQLAlchemy syntax
-        profile = UserProfile.query.filter_by(user_id=user_id).first()
-        
-        if profile:
-            profile.plaid_access_token = access_token
-            profile.plaid_item_id = item_id
-            db.session.commit()
-            
-            print(f"--- SUCCESS: DB Entry Updated for User {user_id} ---")
-            print(f"Access Token Saved: {access_token}")
-            
-            return jsonify({"status": "success", "message": "Tokens saved successfully."})
-        else:
-            return jsonify({"error": "UserProfile matching user_id not found"}), 404
+ACCOUNT_GROUPS = (
+    ("depository", "Cash", 1),
+    ("investment", "Investments", 1),
+    ("credit", "Credit Cards", -1),
+    ("loan", "Loans", -1),
+)
 
-    except plaid.ApiException as e:
-        return jsonify({"error": f"Plaid Exchange Failed: {e.body}"}), 400
+
+def account_summary(accounts):
+    """Balances grouped like a bank's account overview. Credit cards and loans
+    count against the total; anything else counts toward it."""
+    groups = []
+    seen = set()
+    for kind, label, sign in ACCOUNT_GROUPS:
+        rows = [a for a in accounts if (a.get("type") or "") == kind]
+        seen.update(id(a) for a in rows)
+        if rows:
+            groups.append({"label": label, "sign": sign, "accounts": rows,
+                           "total": sum(float(a["balance_current"] or 0) for a in rows)})
+    other = [a for a in accounts if id(a) not in seen]
+    if other:
+        groups.append({"label": "Other", "sign": 1, "accounts": other,
+                       "total": sum(float(a["balance_current"] or 0) for a in other)})
+    assets = sum(g["total"] for g in groups if g["sign"] > 0)
+    debts = sum(g["total"] for g in groups if g["sign"] < 0)
+    return {"groups": groups, "assets": assets, "debts": debts, "net": assets - debts}
+
+
+def upcoming_bills(user, now, limit=4):
+    """The next bills by due date, soonest (and overdue) first."""
+    bills = []
+    for sub in storage.list_subscriptions(db, user):
+        due = date.fromisoformat(sub["due_date"])
+        bills.append({"name": sub["name"], "cost": sub["cost"], "due": due,
+                      "days": (due - now).days, "category": sub["category_label"],
+                      "icon": sub["category_icon"]})
+    bills.sort(key=lambda b: (b["due"], b["name"].lower()))
+    return bills[:limit]
+
+
+def friends_leaderboard(user):
+    return points.leaderboard(db, user, storage.friends_of(db, user))
+
 
 @app.route("/")
 def home():
-    user_id = session.get('user_id')
-    if not user_id:
-        flash("Please log in to access this page.", "error")
-        return redirect(url_for('login'))
+    user = current_user_key()
+    months = []
+    spending = []
+
+    # Linked bank: sync on load, then chart real monthly spending (TC-09.7.1, TC-09.7.2).
+    bank = load_bank_data(sync=True)
+    comparison = None
+    if bank["transactions"]:
+        months, spending = plaid.monthly_spending(bank["transactions"])
+        comparison = plaid.compare_months(bank["transactions"], today())  # FR-4
+
+    budgets, from_bank = budget_rows(user, bank["transactions"])
+    total_limit, total_spent, remaining = budget_totals(budgets)
+    points.check_budget(db, user, budgets, bank["transactions"], today())
+
+    # Drawn per request into the page: no shared image file (see charts.py).
+    chart = charts.spending_chart(months, spending)
+
+    board = friends_leaderboard(user)
+    top = board[:5]
+    if not any(row["is_you"] for row in top):
+        top.append(next(row for row in board if row["is_you"]))
+
+    now = today()
+    top_budgets = sorted(budgets, key=lambda b: b["percentage"], reverse=True)[:4]
+
+    return render_template("dashboard.html", bank=bank, comparison=comparison,
+                           chart=chart, total_limit=total_limit,
+                           total_spent=total_spent, remaining=remaining,
+                           budget_from_bank=from_bank, leaderboard=top,
+                           summary=account_summary(bank["accounts"]),
+                           budgets=top_budgets, budget_count=len(budgets),
+                           bills=upcoming_bills(user, now), now=now)
+
+
+# ---------------------------------------------------------------------------
+# Subscriptions and bills
+# ---------------------------------------------------------------------------
+BILL_PAY_WINDOW_DAYS = 30
+
+
+def parse_amount(text):
+    """A positive, finite number, or None (TC-05.0.4, TC-06.0.2)."""
     try:
-        user = User.query.get(user_id)
-        if not user or not user.is_active:
-            session.clear()
-            flash("Your session is invalid or has expired.", "error")
-            return redirect(url_for('login'))
-        
+        value = float(str(text).strip())
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
-        months = ["May", "June", "July", "August", "September", "October"]
-        spending = [250, 300, 220, 400, 350, 275]
 
-        plt.figure(figsize=(8, 4))
-        plt.plot(months, spending, marker="o")
-        plt.title("Spending Over Time")
-        plt.xlabel("Date")
-        plt.ylabel("Amount Spent ($)")
-        plt.grid(True)
+def parse_date(text):
+    try:
+        return date.fromisoformat(str(text).strip())
+    except ValueError:
+        return None
 
-        plt.savefig("static/spending.png", bbox_inches="tight")
-        plt.close()
-
-        return render_template("dashboard.html")
 
     except Exception as e:
         print(f"Error loading dashboard: {e}")
@@ -443,223 +522,470 @@ def home():
         return redirect(url_for('login'))
 
 @app.route("/subscriptions", methods=["GET", "POST"])
+@app.route("/bills", methods=["GET", "POST"])
 def subscriptions():
+    """Recurring bills and subscriptions."""
+
+    user = current_user_key()
+    error, form = "", {}
+
     if request.method == "POST":
-        name = request.form.get("name", "").strip()
-        cost = request.form.get("cost", "").strip()
-        billing_date = request.form.get("billing_date", "")
+        form = {
+            key: request.form.get(key, "").strip()
+            for key in ("name", "cost", "billing_date", "category")
+        }
 
-        try:
-            cost = float(cost)
+        cost = parse_amount(form["cost"])
+        due = parse_date(form["billing_date"])
+        category = form["category"] or storage.DEFAULT_BILL_CATEGORY
 
-            if name and cost > 0 and billing_date:
-                date_parts = billing_date.split("-")
-                month = int(date_parts[1])
-                day = int(date_parts[2])
+        if (
+            form["name"]
+            and cost is not None
+            and due is not None
+            and category in storage.BILL_CATEGORIES
+        ):
+            storage.add_postgres_subscription(
+                postgres_db,
+                user,
+                form["name"][:100],
+                round(cost, 2),
+                due.isoformat(),
+                category=category
+            )
 
-                month_names = [
-                    "January", "February", "March", "April",
-                    "May", "June", "July", "August",
-                    "September", "October", "November", "December"
-                ]
+            return redirect(
+                url_for(
+                    "subscriptions",
+                    type=request.args.get("type") or None
+                )
+            )
 
-                subscriptions_data.append({
-                    "name": name,
-                    "cost": cost,
-                    "billing_date": f"Renews {month_names[month - 1]} {day}",
-                    "color": "new-subscription-card"
-                })
+        if not form["name"]:
+            error = "Enter a name for the bill."
+        elif cost is None:
+            error = "Enter a cost above $0, like 15.49."
+        elif due is None:
+            error = "Enter a valid due date."
+        else:
+            error = "Choose a bill type."
 
-        except (ValueError, IndexError):
-            pass
+    rows = storage.list_postgres_subscriptions(
+        postgres_db, user
+    )
 
-        return redirect(url_for("subscriptions"))
+    total_cost = sum(item["cost"] for item in rows)
 
-    total_cost = sum(item["cost"] for item in subscriptions_data)
+    groups = []
+
+    for key, (label, icon) in storage.BILL_CATEGORIES.items():
+        items = sorted(
+            (r for r in rows if r["category"] == key),
+            key=lambda r: r["due_date"]
+        )
+
+        if items:
+            groups.append({
+                "key": key,
+                "label": label,
+                "icon": icon,
+                "bills": items,
+                "total": sum(r["cost"] for r in items)
+            })
+
+    selected = request.args.get("type", "")
+
+    if selected not in storage.BILL_CATEGORIES:
+        selected = ""
+
+    shown = [
+        g for g in groups
+        if not selected or g["key"] == selected
+    ]
 
     return render_template(
         "subscriptions.html",
-        subscriptions=subscriptions_data,
-        total_cost=total_cost
+        subscriptions=rows,
+        total_cost=total_cost,
+        groups=groups,
+        shown_groups=shown,
+        selected=selected,
+        categories=storage.BILL_CATEGORIES,
+        error=error,
+        form=form
+    ), 400 if error else 200
+
+@app.route("/subscriptions/remove/<int:subscription_id>", methods=["POST"])
+def remove_subscription(subscription_id):
+    user = current_user_key()
+
+    removed = storage.remove_postgres_subscription(
+        postgres_db,
+        user,
+        subscription_id
     )
 
-
-@app.route("/subscriptions/remove/<int:subscription_index>", methods=["POST"])
-def remove_subscription(subscription_index):
-    if 0 <= subscription_index < len(subscriptions_data):
-        subscriptions_data.pop(subscription_index)
+    if removed:
+        flash("Subscription successfully removed.")
+    else:
+        flash("Subscription not found.")
 
     return redirect(url_for("subscriptions"))
 
-budgets_data = [
-    {"category": "Food", "limit": 400, "spent": 250},
-    {"category": "Transportation", "limit": 200, "spent": 100},
-    {"category": "Entertainment", "limit": 150, "spent": 90}
-]
 
-def cleanup_user_budget_goals(user_id, current_date=None):
-    """Deletes goals that were reached in a prior month."""
-    today = current_date or date.today()
-    goals = BudgetGoal.query.filter_by(user_id=user_id).all()
-    deleted = False
-    for goal in goals:
-        if goal.should_self_delete(today):
-            db.session.delete(goal)
-            deleted = True
-    if deleted:
-        db.session.commit()
 
-@app.route("/budgeting", methods=["GET"])
+@app.route("/subscriptions/<int:sub_id>/paid", methods=["POST"])
+def mark_bill_paid(sub_id):
+
+    user = current_user_key()
+    now = today()
+
+    expected_due = parse_date(
+        request.form.get("due_date", "")
+    )
+
+    if expected_due is None:
+        flash("Invalid billing date.")
+        return redirect(url_for("subscriptions"))
+
+    result = storage.record_postgres_bill_payment(
+        postgres_db,
+        user,
+        sub_id,
+        expected_due,
+        now,
+        BILL_PAY_WINDOW_DAYS
+    )
+
+    if result == "not_found":
+        return "Bill not found.", 404
+
+    elif result == "too_early":
+        flash(
+            f"You can mark a bill paid up to "
+            f"{BILL_PAY_WINDOW_DAYS} days before it's due."
+        )
+
+    elif result == "already_processed":
+        flash("This bill has already been processed or updated.")
+
+    elif result == "on_time_rewarded":
+        flash("Bill successfully paid on time! You earned 50 points!")
+
+    elif result == "on_time":
+        flash("Bill successfully marked paid on time!")
+
+    elif result == "late":
+        flash("Bill marked paid after its due date.")
+
+    return redirect(url_for("subscriptions"))
+
+
+# ---------------------------------------------------------------------------
+# Budgets and savings goals
+# ---------------------------------------------------------------------------
+
+@app.route("/budgeting", methods=["GET", "POST"])
 def budgeting():
-    user_id = session.get("user_id")
-    if not user_id:
-        return redirect(url_for("login"))
+    user = current_user_key()
+    if request.method == "POST":
+        category = request.form.get("category", "").strip()
+        limit = parse_amount(request.form.get("limit", ""))
 
-    cleanup_user_budget_goals(user_id)
-    goals = BudgetGoal.query.filter_by(user_id=user_id).order_by(BudgetGoal.target_date.asc()).all()
-    total_budgeted = sum(g.target_amount for g in goals)
-    total_saved = sum(g.current_amount for g in goals)
-    total_remaining = sum(g.remaining_amount for g in goals)
+        if not category or limit is None:
+            flash("Please enter a category name and a limit above $0.")
+        elif storage.budget_exists(db, user, category):  # TC-06.0.3
+            flash(f"You already have a budget called {category}.")
+        else:
+            storage.add_budget(db, user, category[:60], round(limit, 2))
+
+        return redirect(url_for("budgeting"))
+
+    bank = load_bank_data(sync=False)
+    rows, from_bank = budget_rows(user, bank["transactions"])
+    total_limit, total_spent, remaining = budget_totals(rows)
 
     return render_template(
         "budgeting.html",
-        goals=goals,
-        goal_count=len(goals),
-        total_budgeted=total_budgeted,
-        total_saved=total_saved,
-        total_remaining=total_remaining
+        budgets=rows,
+        budget_from_bank=from_bank,
+        total_limit=total_limit,
+        total_spent=total_spent,
+        remaining=remaining,
+        goals=storage.list_goals(db, user),
+        today=today().isoformat(),
     )
 
-@app.route("/budgeting/goals/add", methods=["POST"])
-def add_budget_goal():
-    user_id = session.get("user_id")
-    if not user_id:
-        return redirect(url_for("login"))
-
-    cleanup_user_budget_goals(user_id)
-
-     # Constraint 1: Maximum 10 custom budgets per user
-    current_count = BudgetGoal.query.filter_by(user_id=user_id).count()
-    if current_count >= 10:
-        flash("You have reached the limit of 10 custom budget goals. Please delete an existing goal first.", "error")
-        return redirect(url_for("budgeting"))
-
-    name = request.form.get("name", "").strip()
-    amount_raw = request.form.get("amount", "").strip()
-    target_date_raw = request.form.get("target_date", "").strip()
-
-    # Constraint 2: Name must not be empty
-    if not name:
-        flash("Please enter a valid goal name.", "error")
-        return redirect(url_for("budgeting"))
-
-    # Constraint 3: Must be a positive dollar amount
-    try:
-        amount = float(amount_raw)
-        if amount <= 0:
-            flash("Budget amount must be a positive dollar amount greater than $0.00.", "error")
-            return redirect(url_for("budgeting"))
-    except ValueError:
-        flash("Invalid dollar amount entered.", "error")
-        return redirect(url_for("budgeting"))
-
-     # Constraint 4: Valid future time-frame
-    try:
-        target_date = datetime.strptime(target_date_raw, "%Y-%m-%d").date()
-        if target_date <= date.today():
-            flash("Time-frame target date must be set in the future.", "error")
-            return redirect(url_for("budgeting"))
-    except (ValueError, TypeError):
-        flash("Please select a valid target date.", "error")
-        return redirect(url_for("budgeting"))
-
-    # Create goal linked only to the authenticated user
-    new_goal = BudgetGoal(
-        user_id=user_id,
-        name=name,
-        target_amount=amount,
-        start_date=date.today(),
-        target_date=target_date,
-        current_amount=0.0
-    )
-    db.session.add(new_goal)
-    db.session.commit()
-
-    flash(f"Budget goal '{name}' successfully created!", "success")
-    return redirect(url_for("budgeting"))
-
-@app.route("/budgeting/goals/delete/<int:goal_id>", methods=["POST"])
-def delete_budget_goal(goal_id):
-    user_id = session.get("user_id")
-    if not user_id:
-        return redirect(url_for("login"))
-
-    # Constraint 5: User authorization check (cannot delete another user's goal)
-    goal = BudgetGoal.query.filter_by(id=goal_id, user_id=user_id).first()
-    if not goal:
-        flash("Budget goal not found or unauthorized.", "error")
-        return redirect(url_for("budgeting"))
-
-    db.session.delete(goal)
-    db.session.commit()
-    flash(f"Budget goal '{goal.name}' was deleted.", "success")
-    return redirect(url_for("budgeting"))
-
-@app.route("/budgeting/goals/update-progress/<int:goal_id>", methods=["POST"])
-def update_goal_progress(goal_id):
-    user_id = session.get("user_id")
-    if not user_id:
-        return redirect(url_for("login"))
-
-    goal = BudgetGoal.query.filter_by(id=goal_id, user_id=user_id).first()
-    if not goal:
-        flash("Budget goal not found.", "error")
-        return redirect(url_for("budgeting"))
-    try:
-        saved_amount = float(request.form.get("current_amount", "0"))
-        goal.update_progress(saved_amount)
-        db.session.commit()
-        if goal.is_reached:
-            flash(f"🎉 Goal reached for '{goal.name}'! It will stay active until next month.", "success")
-    except ValueError:
-        flash("Invalid progress amount.", "error")
-    return redirect(url_for("budgeting"))
 
 @app.route("/budgeting/remove/<int:budget_index>", methods=["POST"])
 def remove_budget(budget_index):
-    if 0 <= budget_index < len(budgets_data):
-        budgets_data.pop(budget_index)
-
+    storage.remove_budget_at(db, current_user_key(), budget_index)
     return redirect(url_for("budgeting"))
+
+
+@app.route("/goals", methods=["POST"])
+def add_goal():
+    name = request.form.get("name", "").strip()
+    target = parse_amount(request.form.get("target", ""))
+    deadline_text = request.form.get("deadline", "").strip()
+    deadline = parse_date(deadline_text) if deadline_text else None
+
+    if not name or target is None:
+        flash("Please enter a goal name and a target above $0.")
+    elif deadline_text and (deadline is None or deadline < today()):
+        flash("Please pick a target date that hasn't passed.")
+    else:
+        storage.add_goal(db, current_user_key(), name[:60], round(target, 2),
+                         deadline.isoformat() if deadline else None, today())
+    return redirect(url_for("budgeting"))
+
+
+@app.route("/goals/<int:goal_id>/add", methods=["POST"])
+def add_to_goal(goal_id):
+    user = current_user_key()
+    amount = parse_amount(request.form.get("amount", ""))
+    if amount is None:
+        flash("Please enter an amount above $0.")
+        return redirect(url_for("budgeting"))
+    goal = storage.add_to_goal(db, user, goal_id, round(amount, 2), today())
+    if goal is None:
+        return "Goal not found.", 404
+    if goal["just_completed"]:
+        if points.award(db, user, "goal", str(goal_id), today()):
+            flash(f"Goal complete: {goal['name']}! +{points.RULES['goal']['points']} points.")
+        else:
+            flash(f"Goal complete: {goal['name']}! (Goal points are limited to one per month.)")
+    return redirect(url_for("budgeting"))
+
+
+@app.route("/goals/<int:goal_id>/delete", methods=["POST"])
+def delete_goal(goal_id):
+    if request.form.get("confirm") != "yes":  # SRS 12.2.3
+        flash("Please confirm that you want to delete this goal.")
+        return redirect(url_for("budgeting"))
+    if not storage.delete_goal(db, current_user_key(), goal_id):
+        return "Goal not found.", 404
+    flash("Goal deleted.")
+    return redirect(url_for("budgeting"))
+
+
+def parse_month(text, default):
+    """'YYYY-MM' -> first day of that month, or default."""
+    try:
+        year, month = (int(part) for part in str(text).split("-"))
+        return date(year, month, 1)
+    except (TypeError, ValueError):
+        return default
+
+
+def bills_for_month(user, first, now):
+    """Each subscription's bill in the month starting at `first`, with a status:
+    paid (a payment was recorded for that due date), overdue (the current bill,
+    past due) or upcoming. Months before a subscription's current bill show
+    only bills that were marked paid."""
+    days_in_month = calendar.monthrange(first.year, first.month)[1]
+    paid_dates = {(row["subscription_id"], row["due_date"]) for row in db.query(
+        "SELECT subscription_id, due_date FROM bill_payments WHERE user_key = ?", (user,))}
+    bills = []
+    for sub in storage.list_subscriptions(db, user):
+        next_due = date.fromisoformat(sub["due_date"])
+        due = first.replace(day=min(next_due.day, days_in_month))
+        if (sub["id"], due.isoformat()) in paid_dates:
+            status = "paid"
+        elif due < next_due:
+            continue
+        elif due == next_due and due < now:
+            status = "overdue"
+        else:
+            status = "upcoming"
+        bills.append({"name": sub["name"], "cost": sub["cost"], "due": due, "status": status,
+                      "category": sub["category_label"], "icon": sub["category_icon"]})
+    bills.sort(key=lambda b: (b["due"], b["name"].lower()))
+    return bills
+
 
 @app.route("/reminders")
 def reminders():
-    return render_template("reminders.html")
+    user = current_user_key()
+    now = today()
+    first = parse_month(request.args.get("month"), now.replace(day=1))
+    bills = bills_for_month(user, first, now)
+    days_in_month = calendar.monthrange(first.year, first.month)[1]
+    by_day = defaultdict(list)
+    for bill in bills:
+        by_day[bill["due"].day].append(bill)
+    leading_blanks = (first.weekday() + 1) % 7          # grid starts on Sunday
+    trailing_blanks = (-(leading_blanks + days_in_month)) % 7
+    prev_month = (first - timedelta(days=1)).replace(day=1)
+    next_month = storage.add_months(first)
+    unpaid = [b for b in bills if b["status"] != "paid"]
+
+    return render_template(
+        "reminders.html",
+        month_label=first.strftime("%B %Y"),
+        days=[{"day": d, "bills": by_day.get(d, []),
+               "is_today": first.replace(day=d) == now} for d in range(1, days_in_month + 1)],
+        leading_blanks=leading_blanks,
+        trailing_blanks=trailing_blanks,
+        bills=bills,
+        upcoming_count=sum(1 for b in bills if b["status"] == "upcoming"),
+        overdue_count=sum(1 for b in bills if b["status"] == "overdue"),
+        total_due=sum(b["cost"] for b in unpaid),
+        prev_month=prev_month.strftime("%Y-%m"),
+        next_month=next_month.strftime("%Y-%m"),
+        this_month=now.strftime("%Y-%m"),
+        viewing_this_month=first == now.replace(day=1),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Social: friends and the leaderboard (FR-7, 11.1.5)
+# ---------------------------------------------------------------------------
+
+def lookup_username(name):
+    """Retrieve a Supabase user's profile by username."""
+    return storage.find_postgres_profile(
+        postgres_db, name
+    )
 
 
 @app.route("/social")
 def social():
-    friends = [
-        {"username": "Laurence", "points": 1250, "level": 6},
-        {"username": "Adam", "points": 980, "level": 5},
-        {"username": "Michael", "points": 875, "level": 3}
-    ]
+    user = current_user_key()
 
-    current_user = {
-        "username": "cash",
-        "points": 1250,
-        "level": 4
-    }
+    friend_ids = storage.postgres_friends_of(
+        postgres_db, user
+    )
 
-    leaderboard = friends + [current_user]
-    leaderboard.sort(key=lambda user: user["points"], reverse=True)
+    board = points.leaderboard_postgres(
+        postgres_db,
+        user,
+        friend_ids
+    )
+
+    me = next(
+        (row for row in board if row["is_you"]),
+        None
+    )
+
+    if me is None:
+        return "User profile not found.", 404
+
+    friends = sorted(
+        (row for row in board if not row["is_you"]),
+        key=lambda r: r["username"].lower()
+    )
 
     return render_template(
         "social.html",
         friends=friends,
-        current_user=current_user,
-        leaderboard=leaderboard
+        current_user=me,
+        leaderboard=board,
+        incoming=storage.postgres_incoming_requests(
+            postgres_db, user
+        ),
+        outgoing=storage.postgres_outgoing_requests(
+            postgres_db, user
+        ),
+        rules=points.RULES,
+        awards=points.recent_awards_postgres(
+            postgres_db, user
+        ),
+        month_points=points.monthly_points_postgres(
+            postgres_db, user, today()
+        ),
     )
+
+
+@app.route("/social/friends/add", methods=["POST"])
+def add_friend():
+    user = current_user_key()
+
+    name = request.form.get("username", "").strip()
+
+    other = lookup_username(name) if name else None
+
+    if not name:
+        flash("Enter a username to send a friend request.")
+
+    elif other is None:
+        flash(f"No user called {name[:30]} was found.")
+
+    elif str(other["id"]) == str(user):
+        flash("You can't add yourself as a friend.")
+
+    else:
+        result = storage.send_postgres_friend_request(
+            postgres_db,
+            user,
+            str(other["id"])
+        )
+
+        username = other["username"]
+
+        flash({
+            "sent": f"Friend request sent to {username}.",
+            "accepted": f"You and {username} are now friends.",
+            "exists": f"You already have a request or friendship with {username}.",
+            "self": "You can't add yourself as a friend."
+        }[result])
+
+    return redirect(url_for("social"))
+
+
+@app.route("/social/friends/<username>/accept", methods=["POST"])
+def accept_friend(username):
+    user = current_user_key()
+
+    other = lookup_username(username)
+
+    if other is None:
+        flash("User not found.")
+
+    elif storage.accept_postgres_friend_request(
+        postgres_db,
+        user,
+        str(other["id"])
+    ):
+        flash(f"You and {other['username']} are now friends.")
+
+    else:
+        flash("That friend request no longer exists.")
+
+    return redirect(url_for("social"))
+
+@app.route("/social/friends/<username>/remove", methods=["POST"])
+def remove_friend(username):
+    """Decline, cancel, or remove a friendship."""
+
+    user = current_user_key()
+
+    other = lookup_username(username)
+
+    if other is None:
+        flash("User not found.")
+
+    elif storage.remove_postgres_friendship(
+        postgres_db,
+        user,
+        str(other["id"])
+    ):
+        flash(f"{other['username']} removed.")
+
+    else:
+        flash("Friendship or friend request not found.")
+
+    return redirect(url_for("social"))
+
+
+# ---------------------------------------------------------------------------
+# Registration (accounts live in the local database; replaces Supabase)
+# ---------------------------------------------------------------------------
+
+REGISTER_SUCCESS = (
+    "Registration submitted! Check your email if confirmation is required."
+)
+
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -667,23 +993,33 @@ def register():
     success = ""
 
     if request.method == "POST":
+        ip = client_ip()
+
+        if not register_limiter.try_hit(ip):
+            error = (
+                "Too many sign-up attempts. Please try again in "
+                f"{wait_message(register_limiter.retry_after(ip))}."
+            )
+            return render_template(
+                "register.html",
+                error=error,
+                success=success
+            ), 429
+
         username = request.form.get("username", "").strip()
-        email = request.form.get("email", "").strip()
+        email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
         confirm_password = request.form.get("confirm_password", "")
 
-        if not username or not email or not password or not confirm_password:
-            error = "Please fill out all fields."
+        error = validate_registration(
+            username, email, password, confirm_password
+        )
 
-        elif password != confirm_password:
-            error = "Passwords do not match."
-
-        elif len(password) < 6:
-            error = "Password must contain at least 6 characters."
-
-        else:
+        if not error:
             try:
-                response = supabase.auth.sign_up({
+                client = get_supabase_client()
+
+                response = client.auth.sign_up({
                     "email": email,
                     "password": password,
                     "options": {
@@ -693,12 +1029,56 @@ def register():
                     }
                 })
 
-                success = "Registration submitted! Please check your email for a confirmation link."
+                if response.user is not None:
+                    success = REGISTER_SUCCESS
+                else:
+                    error = "Registration failed. Please try again."
 
-            except Exception as e:
-                error = f"Registration failed: {str(e)}"
+            except Exception as exc:
+                app.logger.warning(
+                    "Supabase registration failed: %s",
+                    type(exc).__name__
+                )
+                error = "Registration failed. Please try again later."
 
-    return render_template("register.html", error=error, success=success)
+    return render_template(
+        "register.html",
+        error=error,
+        success=success
+    )
+
+
+def validate_registration(username, email, password, confirm_password):
+    """Return an error message, or "" if the registration form is valid."""
+
+    if not username or not email or not password or not confirm_password:
+        return "Please fill out all fields."
+
+    if not USERNAME_PATTERN.match(username):
+        return (
+            "Username must be 3-30 characters and use only letters, numbers, "
+            "dots, dashes or underscores."
+        )
+
+    if not EMAIL_PATTERN.match(email):
+        return "Please enter a valid email address."
+
+    if password != confirm_password:
+        return "Passwords do not match."
+
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return f"Password must contain at least {MIN_PASSWORD_LENGTH} characters."
+
+    if not password.strip():
+        return "Password cannot be only spaces."
+
+    if any(unicodedata.category(ch) == "Cc" for ch in password):
+        return "Password cannot contain control characters such as tabs or line breaks."
+
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        return "Password is too long (maximum 72 characters, fewer if it uses emoji or accents)."
+
+    return ""
 
 @app.route("/logout")
 def logout():
@@ -706,5 +1086,151 @@ def logout():
     flash("You have been successfully logged out.", "success")
     return redirect(url_for("login"))
 
+
+# ---------------------------------------------------------------------------
+# Plaid routes (sequence diagram steps 1-35). All need a login (require_login).
+# The access token never appears in a response, cookie or session (TC-09.2.2).
+# ---------------------------------------------------------------------------
+PLAID_DISABLED_MESSAGE = "Bank linking isn't set up on this server yet."
+
+
+def load_bank_data(sync):
+    """Accounts and transactions for the current user, syncing first if asked.
+    On a Plaid failure the last saved data is still returned (SRS 12.2.2)."""
+    data = {"enabled": plaid_ready(), "items": [], "accounts": [], "transactions": [],
+            "errors": [], "relink": []}
+    if not data["enabled"]:
+        return data
+    user = current_user_key()
+    try:
+        if sync:
+            result = plaid.sync_user(plaid_client, plaid_store, plaid_cipher, user)
+            data["errors"], data["relink"] = result["errors"], result["relink"]
+        data["items"] = [{"item_id": i["item_id"], "institution_name": i.get("institution_name")}
+                         for i in plaid_store.get_items(user)]
+        data["accounts"] = plaid_store.get_accounts(user)
+        data["transactions"] = plaid_store.get_transactions(user, limit=None)
+    except Exception:
+        app.logger.exception("Loading bank data failed")
+        data["errors"].append(plaid.DEFAULT_ERROR)
+        return data
+    if sync and data["items"] and not data["errors"]:
+        try:
+            points.record_sync_day(db, user, today())  # "Track expenses for 7 days"
+        except Exception:
+            app.logger.exception("Recording the sync day failed")
+    return data
+
+
+def public_account(a):
+    """Fields safe to send to the browser: no tokens, mask only (TC-09.3.5)."""
+    keys = ("account_id", "item_id", "institution_name", "name", "mask", "type",
+            "subtype", "balance_current", "balance_available", "iso_currency_code",
+            "last_updated")
+    return {k: a.get(k) for k in keys}
+
+
+def public_transaction(t):
+    keys = ("transaction_id", "account_id", "amount", "date", "name", "merchant_name",
+            "category", "pending")
+    return {k: t.get(k) for k in keys}
+
+
+def plaid_error_response(exc, status=502):
+    app.logger.warning("Plaid error %s (request_id=%s): %s",
+                       exc.error_code, exc.request_id, exc.message)
+    if exc.error_code == "RATE_LIMIT_EXCEEDED":
+        status = 429
+    return jsonify({"error": plaid.friendly_message(exc), "code": exc.error_code}), status
+
+
+@app.route("/accounts")
+def accounts():
+    bank = load_bank_data(sync=True)
+    summary = account_summary(bank["accounts"])
+    cash_total = sum(g["total"] for g in summary["groups"] if g["label"] == "Cash")
+    return render_template("accounts.html", bank=bank, summary=summary, cash_total=cash_total,
+                           disabled_message=PLAID_DISABLED_MESSAGE)
+
+
+@app.route("/plaid/link_token", methods=["POST"])
+def plaid_link_token():
+    if not plaid_ready():
+        return jsonify({"error": PLAID_DISABLED_MESSAGE}), 503
+    user = current_user_key()
+    payload = request.get_json(silent=True) or {}
+    access_token = None
+    item_id = payload.get("item_id")
+    try:
+        if item_id:  # update mode: reconnect a bank that needs a new login
+            item = plaid_store.get_item(user, str(item_id))
+            if not item:
+                return jsonify({"error": "Bank connection not found."}), 404
+            access_token = plaid_cipher.decrypt(item["access_token_enc"])
+        token = plaid_client.create_link_token(user, access_token=access_token)
+    except plaid.PlaidError as exc:
+        return plaid_error_response(exc)
+    return jsonify({"link_token": token})
+
+
+@app.route("/plaid/exchange_token", methods=["POST"])
+def plaid_exchange_token():
+    if not plaid_ready():
+        return jsonify({"error": PLAID_DISABLED_MESSAGE}), 503
+    payload = request.get_json(silent=True) or {}
+    public_token = str(payload.get("public_token") or "").strip()
+    if not public_token:
+        return jsonify({"error": "Missing public_token."}), 400
+    institution = payload.get("institution") if isinstance(payload.get("institution"), dict) else {}
+    user = current_user_key()
+    try:
+        plaid.link_bank(plaid_client, plaid_store, plaid_cipher, user, public_token, institution)
+    except plaid.PlaidError as exc:
+        return plaid_error_response(exc, status=400)
+    result = plaid.sync_user(plaid_client, plaid_store, plaid_cipher, user)
+    return jsonify({"ok": True, "errors": result["errors"]})
+
+
+@app.route("/plaid/accounts")
+def plaid_accounts():
+    bank = load_bank_data(sync=False)
+    return jsonify({"accounts": [public_account(a) for a in bank["accounts"]],
+                    "errors": bank["errors"]})
+
+
+@app.route("/plaid/transactions")
+def plaid_transactions():
+    bank = load_bank_data(sync=True)
+    return jsonify({"transactions": [public_transaction(t) for t in bank["transactions"]],
+                    "errors": bank["errors"], "relink": bank["relink"]})
+
+
+@app.route("/plaid/disconnect", methods=["POST"])
+def plaid_disconnect():
+    if not plaid_ready():
+        flash(PLAID_DISABLED_MESSAGE)
+        return redirect(url_for("accounts"))
+    item_id = request.form.get("item_id", "")
+    if request.form.get("confirm") != "yes":  # SRS 12.2.3
+        flash("Please confirm that you want to disconnect this bank.")
+        return redirect(url_for("accounts"))
+    if plaid.disconnect_item(plaid_client, plaid_store, plaid_cipher, current_user_key(), item_id):
+        flash("Bank disconnected. We will no longer retrieve its activity.")
+        return redirect(url_for("accounts"))
+    return "Bank connection not found.", 404
+
+# ---------------------------------------------------------------------------
+# Optional dev tools (devtools/ folder): leaderboard demo page at /dev.
+# Nothing else in the app depends on it. Leave DEV_TOOLS_USERS empty and it
+# isn't registered; delete the folder and this block does nothing.
+# ---------------------------------------------------------------------------
+if importlib.util.find_spec("devtools") is not None:
+    import devtools
+    devtools.init_app(app, get_db=lambda: db, today=lambda: today(),
+                      current_user=lambda: current_user_key(),
+                      leaderboard=lambda user: friends_leaderboard(user),
+                      username_pattern=USERNAME_PATTERN)
+
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

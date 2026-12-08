@@ -1,63 +1,253 @@
-
 {% extends "base.html" %}
 
 {% block title %}Dashboard | Ca$h Cache{% endblock %}
 
+{% macro money(v) %}${{ "{:,.2f}".format(v|float) }}{% endmacro %}
+
 {% block content %}
-<h1>Your Financial Overview</h1>
-<p>A clearer picture of your finances.</p>
+<div class="dash-head">
+    <div>
+        <span class="dash-date">{{ now.strftime("%A, %B") }} {{ now.day }}</span>
+        <h1>Welcome back, {{ session.username }}</h1>
 
-<div class="dashboard">
-    <div class="card">
-        <div class="card-icon budget-icon">
-            <i data-lucide="wallet"></i>
+        <!-- Temporary Supabase Authentication Test -->
+        <p>Username: {{ session.get("username") }}</p>
+        <p>Email: {{ session.get("email") }}</p>
+        <p>User ID: {{ session.get("user_id") }}</p>
+
+    </div>
+    <div class="dash-actions">
+        <a class="dash-action" href="{{ url_for('accounts') }}" title="Bank accounts"><i data-lucide="landmark"></i><span>{% if bank and bank.accounts %}Accounts{% else %}Connect a bank{% endif %}</span></a>
+        <a class="dash-action" href="{{ url_for('budgeting') }}" title="Add a budget" aria-label="Add a budget"><i data-lucide="plus"></i><span>Budget</span></a>
+        <a class="dash-action" href="{{ url_for('subscriptions') }}" title="Add a bill" aria-label="Add a bill"><i data-lucide="plus"></i><span>Bill</span></a>
+    </div>
+</div>
+
+{# ---- Summary strip ---------------------------------------------------- #}
+<div class="dash-summary">
+    <div class="summary-hero">
+        <span class="summary-label">Net Balance</span>
+        {% if bank and bank.accounts %}
+        <strong class="summary-value">{% if summary.net < 0 %}-{% endif %}{{ money(summary.net|abs) }}</strong>
+        <div class="summary-split">
+            <span><i data-lucide="arrow-up-right"></i>Assets {{ money(summary.assets) }}</span>
+            <span><i data-lucide="arrow-down-right"></i>Debts {{ money(summary.debts) }}</span>
         </div>
+        {% else %}
+        <strong class="summary-value">—</strong>
+        <div class="summary-split"><a href="{{ url_for('accounts') }}">Connect a bank</a></div>
+        {% endif %}
+    </div>
+
+    <div class="card">
+        <div class="card-icon budget-icon"><i data-lucide="wallet"></i></div>
         <h2>Monthly Budget</h2>
-        <p>$1,000.00</p>
+        <p>{{ money(total_limit) }}</p>
     </div>
 
     <div class="card">
-        <div class="card-icon spent-icon">
-            <i data-lucide="credit-card"></i>
-        </div>
+        <div class="card-icon spent-icon"><i data-lucide="credit-card"></i></div>
         <h2>Total Spent</h2>
-        <p>$350.00</p>
+        <p>{{ money(total_spent) }}</p>
     </div>
 
     <div class="card">
-        <div class="card-icon remaining-icon">
-            <i data-lucide="trending-up"></i>
-        </div>
+        <div class="card-icon remaining-icon"><i data-lucide="piggy-bank"></i></div>
         <h2>Money Remaining</h2>
-        <p>$650.00</p>
+        <p class="{% if remaining < 0 %}over-budget{% endif %}">{% if remaining < 0 %}-{% endif %}{{ money(remaining|abs) }}</p>
+        {% if total_limit > 0 %}
+        {% set used = [total_spent / total_limit * 100, 100]|min %}
+        <div class="meter card-meter" role="img" aria-label="{{ '%.0f'|format(used) }}% of budget used">
+            <span class="{% if used >= 100 %}meter-over{% elif used >= 80 %}meter-warn{% endif %}" style="width: {{ '%.1f'|format(used) }}%"></span>
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% if total_limit == 0 and not budget_from_bank %}<p class="bank-muted dash-note"><a href="{{ url_for('budgeting') }}">Set up a budget</a></p>{% endif %}
+
+<div class="dash-grid">
+{# ---- Main column ------------------------------------------------------- #}
+<div class="dash-main">
+    <div class="graph-card spending-chart-card">
+        <div class="bank-item-header">
+            <h2>Spending Over Time</h2>
+            {% if chart %}<span class="bank-muted">Last {{ chart.points|length }} months</span>{% endif %}
+        </div>
+
+        {% if comparison %}
+        <div class="spending-compare">
+            <div class="compare-row">
+                <div><span class="bank-muted">{{ comparison.current_label }} so far</span><strong>{{ money(comparison.current) }}</strong></div>
+                <div><span class="bank-muted">{{ comparison.previous_label }}</span><strong>{{ money(comparison.previous) }}</strong></div>
+                <div><span class="bank-muted">This Month vs Last Month</span>
+                    {% if comparison.change is none %}<strong>—</strong>
+                    {% elif comparison.change > 0 %}<strong class="compare-up">▲ {{ comparison.change }}% more</strong>
+                    {% elif comparison.change < 0 %}<strong class="compare-down">▼ {{ -comparison.change }}% less</strong>
+                    {% else %}<strong>No change</strong>{% endif %}
+                </div>
+            </div>
+        </div>
+        {% endif %}
+
+        {% if chart %}
+        <div class="spending-chart" data-chart>
+            <svg viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="group"
+                 aria-label="Line chart of monthly spending, {{ chart.points[0].label }} to {{ chart.last.label }}">
+                {% for t in chart.ticks %}
+                <line class="chart-grid" x1="{{ chart.left }}" x2="{{ chart.right }}" y1="{{ t.y }}" y2="{{ t.y }}"></line>
+                <text class="chart-axis" x="{{ chart.left - 10 }}" y="{{ t.y }}" text-anchor="end" dominant-baseline="middle">{{ t.label }}</text>
+                {% endfor %}
+                <path class="chart-area" d="{{ chart.area }}"></path>
+                <path class="chart-line" d="{{ chart.line }}"></path>
+                <line class="chart-crosshair" x1="0" x2="0" y1="{{ chart.top }}" y2="{{ chart.baseline }}" data-crosshair></line>
+                {% for p in chart.points %}
+                <text class="chart-axis" x="{{ p.x }}" y="{{ chart.baseline + 24 }}" text-anchor="middle">{{ p.label }}</text>
+                <g class="chart-node" tabindex="0" role="img"
+                   aria-label="{{ p.label }}: {{ p.display }}{% if p.change is not none %}, {{ "{:,}".format(p.change|abs) }}% {{ 'more' if p.change > 0 else 'less' }} than the month before{% endif %}"
+                   data-x="{{ p.x }}" data-y="{{ p.y }}" data-label="{{ p.label }}" data-value="{{ p.display }}"
+                   data-change="{{ '' if p.change is none else p.change }}">
+                    <rect class="chart-hit" x="{{ p.x - chart.hit_width / 2 }}" y="{{ chart.top }}"
+                          width="{{ chart.hit_width }}" height="{{ chart.baseline - chart.top }}"></rect>
+                    <circle class="chart-dot" cx="{{ p.x }}" cy="{{ p.y }}" r="5"></circle>
+                </g>
+                {% endfor %}
+                <text class="chart-end-label" x="{{ chart.last.x }}" y="{{ chart.last.y - 14 }}" text-anchor="end">{{ chart.last.display }}</text>
+            </svg>
+            <div class="chart-tooltip" role="status" aria-live="polite" hidden data-tooltip>
+                <strong data-tip-value></strong>
+                <span data-tip-label></span>
+                <span class="chart-tip-change" data-tip-change></span>
+            </div>
+        </div>
+        <details class="chart-table">
+            <summary>Show as a table</summary>
+            <table class="bank-table">
+                <thead><tr><th>Month</th><th class="num">Spending</th><th class="num">Change</th></tr></thead>
+                <tbody>
+                {% for p in chart.points %}
+                <tr><td>{{ p.label }}</td><td class="num">{{ p.display }}</td>
+                    <td class="num">{% if p.change is none %}—{% elif p.change > 0 %}+{{ "{:,}".format(p.change) }}%{% else %}{{ "{:,}".format(p.change) }}%{% endif %}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </details>
+        <script src="{{ asset('chart.js') }}"></script>
+        {% else %}
+        <p class="bank-muted">No bank spending yet. <a href="{{ url_for('accounts') }}">Connect a bank</a></p>
+        {% endif %}
+    </div>
+
+    <div class="graph-card">
+        <div class="bank-item-header">
+            <h2>Recent Transactions</h2>
+            {% if bank and bank.transactions %}<a href="{{ url_for('accounts') }}">View all</a>{% endif %}
+        </div>
+        {% if bank and bank.transactions %}
+        <table class="bank-table tx-table">
+            <thead><tr><th>Merchant</th><th>Category</th><th>Date</th><th class="num">Amount</th></tr></thead>
+            <tbody>
+            {% for t in bank.transactions[:8] %}
+            {% set amt = t.amount|float %}
+            <tr>
+                <td><span class="tx-merchant"><span class="tx-avatar" aria-hidden="true">{{ (t.merchant_name or t.name or "?")[:1]|upper }}</span>{{ t.merchant_name or t.name }}{% if t.pending %} <span class="tx-pending">Pending</span>{% endif %}</span></td>
+                <td class="tx-category">{{ t.category|category_label }}</td>
+                <td class="tx-date">{{ t.date|nice_date }}</td>
+                <td class="num {% if amt < 0 %}bank-income{% endif %}">{% if amt < 0 %}+{{ money(-amt) }}{% else %}-{{ money(amt) }}{% endif %}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p class="bank-empty">No transactions yet.</p>
+        {% endif %}
     </div>
 </div>
 
-<div class="graph-card">
-    <h2>Spending Over Time</h2>
-    <img src="{{ url_for('static', filename='spending.png') }}" alt="Line graph showing spending over time">
-</div>
+{# ---- Side rail --------------------------------------------------------- #}
+<aside class="dash-rail">
+    {% if bank and bank.accounts %}
+    <div class="graph-card bank-dashboard">
+        <div class="bank-item-header">
+            <h2>Linked Accounts</h2>
+            <a href="{{ url_for('accounts') }}">Manage</a>
+        </div>
+        {% for error in bank.errors %}<div class="bank-notice bank-error">{{ error }} Showing your last saved data.</div>{% endfor %}
+        {% for group in summary.groups %}
+        <div class="acct-group">
+            <div class="acct-group-head"><span>{{ group.label }}</span><span>{{ money(group.total) }}</span></div>
+            {% for account in group.accounts[:4] %}
+            <div class="bank-account-row">
+                <div><strong>{{ account.name }}</strong><span class="bank-muted">{{ account.institution_name or "" }}{% if account.mask %} · •••• {{ account.mask }}{% endif %}</span></div>
+                <div class="bank-balance">{% if account.balance_current is not none %}{{ money(account.balance_current) }}{% else %}—{% endif %}</div>
+            </div>
+            {% endfor %}
+            {% if group.accounts|length > 4 %}<p class="bank-muted acct-more">+ {{ group.accounts|length - 4 }} more</p>{% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% elif bank and bank.enabled %}
+    <div class="graph-card bank-dashboard">
+        <h2>Linked Accounts</h2>
+        <p class="bank-empty">No bank connected yet. <a href="{{ url_for('accounts') }}">Connect a bank</a></p>
+    </div>
+    {% endif %}
 
-<div class="leaderboard-card">
-    <h2>🏆 Leaderboard</h2>
-    <p>See how you rank against other users!</p>
-
-    <div class="leaderboard-row">
-        <span>🥇 1</span>
-        <span>Laurence</span>
-        <strong>1,250 pts</strong>
+    <div class="graph-card">
+        <div class="bank-item-header">
+            <h2>Budgets</h2>
+            <a href="{{ url_for('budgeting') }}">{% if budget_count %}See all{% else %}Add{% endif %}</a>
+        </div>
+        {% for b in budgets %}
+        <div class="budget-line">
+            <div class="budget-line-head"><strong>{{ b.category }}</strong><span>{{ money(b.spent) }} <span class="bank-muted">of {{ money(b.limit) }}</span></span></div>
+            <div class="meter" role="img" aria-label="{{ '%.0f'|format(b.percentage) }}% of {{ b.category }} budget used">
+                <span class="{% if b.percentage >= 100 %}meter-over{% elif b.percentage >= 80 %}meter-warn{% endif %}" style="width: {{ '%.1f'|format(b.percentage) }}%"></span>
+            </div>
+        </div>
+        {% else %}
+        <p class="bank-muted">No budgets yet.</p>
+        {% endfor %}
     </div>
 
-    <div class="leaderboard-row">
-        <span>🥈 2</span>
-        <span>Adam</span>
-        <strong>980 pts</strong>
+    <div class="graph-card">
+        <div class="bank-item-header">
+            <h2>Upcoming Bills</h2>
+            <a href="{{ url_for('reminders') }}">Calendar</a>
+        </div>
+        {% for bill in bills %}
+        <div class="bill-line">
+            <div class="bill-date"><span>{{ bill.due.strftime("%b") }}</span><strong>{{ bill.due.day }}</strong></div>
+            <div class="bill-info"><strong>{{ bill.name }}</strong>
+                <span class="{% if bill.days < 0 %}bill-overdue{% elif bill.days <= 3 %}bill-soon{% else %}bank-muted{% endif %}">
+                {% if bill.days < 0 %}Overdue{% elif bill.days == 0 %}Due today{% elif bill.days == 1 %}Due tomorrow{% else %}In {{ bill.days }} days{% endif %}</span>
+                <span class="bill-cat">{{ bill.category }}</span>
+            </div>
+            <div class="bank-balance">{{ money(bill.cost) }}</div>
+        </div>
+        {% else %}
+        <p class="bank-muted">No bills yet. <a href="{{ url_for('subscriptions') }}">Add one</a></p>
+        {% endfor %}
     </div>
 
-    <div class="leaderboard-row">
-        <span>🥉 3</span>
-        <span>Michael</span>
-        <strong>875 pts</strong>
+    <div class="leaderboard-card">
+        <div class="bank-item-header">
+            <h2>Leaderboard</h2>
+            <a href="{{ url_for('social') }}">Social</a>
+        </div>
+
+        {% for user in leaderboard %}
+        <div class="leaderboard-row">
+            {% if user.rank <= 3 %}
+            <span class="rank-badge"><img src="{{ url_for('static', filename='rank-%d.png' % user.rank) }}" alt="#{{ user.rank }}" title="Rank {{ user.rank }}" width="36" height="36"></span>
+            {% else %}
+            <span class="rank-number">#{{ user.rank }}</span>
+            {% endif %}
+            <span>{{ user.username }}{% if user.is_you %}<span class="you-tag">You</span>{% endif %}</span>
+            <strong>{{ "{:,}".format(user.points) }} pts</strong>
+        </div>
+        {% endfor %}
+        {% if leaderboard|length == 1 %}<p class="bank-empty">No friends yet. <a href="{{ url_for('social') }}">Add friends</a></p>{% endif %}
     </div>
+</aside>
 </div>
 {% endblock %}

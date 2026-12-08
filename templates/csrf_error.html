@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+
+{% block title %}Page Expired - Ca$h Cache{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <h1>This page expired</h1>
+</div>
+<div class="card">
+    <p>Nothing was saved. Go back, reload the page and try again.</p>
+    <p><a href="{{ url_for('home') }}">Back to the dashboard</a></p>
+</div>
+{% endblock %}
