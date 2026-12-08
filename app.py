@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from werkzeug.security import check_password_hash, generate_password_hash
 from supabase import create_client
 from supabase.client import ClientOptions
+from supabase_auth.errors import AuthApiError
 
 import charts
 import plaid_service as plaid
@@ -60,8 +61,8 @@ if not os.environ.get("FLASK_SECRET_KEY"):
 db = storage.Database.from_env()               # CASHCACHE_DB
 plaid_client = plaid.PlaidClient.from_env()   # PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV
 plaid_cipher = plaid.TokenCipher.from_env()   # PLAID_TOKEN_KEY
-plaid_store = plaid.PlaidStore(db)
 postgres_db = storage.PostgresDatabase.from_env() #postgres database connection
+plaid_store = plaid.PlaidStore(postgres_db)
 
 def plaid_ready():
     return bool(plaid_client and plaid_cipher and plaid_store)
@@ -397,7 +398,7 @@ def login():
 def budget_rows(user, transactions):
     """The user's budgets with 'spent' filled in. With a linked bank, spent is
     this month's expenses in the matching category (FR-8, TC-09.7.7)."""
-    rows = storage.list_budgets(db, user)
+    rows = storage.list_postgres_budgets(postgres_db, user)
     from_bank = bool(transactions)
     month = today().strftime("%Y-%m")
     for row in rows:
@@ -444,7 +445,7 @@ def account_summary(accounts):
 def upcoming_bills(user, now, limit=4):
     """The next bills by due date, soonest (and overdue) first."""
     bills = []
-    for sub in storage.list_subscriptions(db, user):
+    for sub in storage.list_postgres_subscriptions(postgres_db, user):
         due = date.fromisoformat(sub["due_date"])
         bills.append({"name": sub["name"], "cost": sub["cost"], "due": due,
                       "days": (due - now).days, "category": sub["category_label"],
@@ -454,7 +455,7 @@ def upcoming_bills(user, now, limit=4):
 
 
 def friends_leaderboard(user):
-    return points.leaderboard(db, user, storage.friends_of(db, user))
+    return points.leaderboard_postgres(postgres_db, user, storage.postgres_friends_of(postgres_db, user))
 
 
 @app.route("/")
@@ -472,15 +473,16 @@ def home():
 
     budgets, from_bank = budget_rows(user, bank["transactions"])
     total_limit, total_spent, remaining = budget_totals(budgets)
-    points.check_budget(db, user, budgets, bank["transactions"], today())
+    points.check_budget_postgres(postgres_db, user, budgets, bank["transactions"], today())
 
     # Drawn per request into the page: no shared image file (see charts.py).
     chart = charts.spending_chart(months, spending)
 
     board = friends_leaderboard(user)
     top = board[:5]
-    if not any(row["is_you"] for row in top):
-        top.append(next(row for row in board if row["is_you"]))
+    me = next((row for row in board if row["is_you"]), None)
+    if me is not None and me not in top:
+        top.append(me)
 
     now = today()
     top_budgets = sorted(budgets, key=lambda b: b["percentage"], reverse=True)[:4]
@@ -689,10 +691,9 @@ def budgeting():
 
         if not category or limit is None:
             flash("Please enter a category name and a limit above $0.")
-        elif storage.budget_exists(db, user, category):  # TC-06.0.3
+        elif (storage.postgres_budget_exists(postgres_db, user, category)  # TC-06.0.3
+              or not storage.add_postgres_budget(postgres_db, user, category[:60], round(limit, 2))):
             flash(f"You already have a budget called {category}.")
-        else:
-            storage.add_budget(db, user, category[:60], round(limit, 2))
 
         return redirect(url_for("budgeting"))
 
@@ -707,14 +708,14 @@ def budgeting():
         total_limit=total_limit,
         total_spent=total_spent,
         remaining=remaining,
-        goals=storage.list_goals(db, user),
+        goals=storage.list_postgres_goals(postgres_db, user),
         today=today().isoformat(),
     )
 
 
 @app.route("/budgeting/remove/<int:budget_index>", methods=["POST"])
 def remove_budget(budget_index):
-    storage.remove_budget_at(db, current_user_key(), budget_index)
+    storage.remove_postgres_budget_at(postgres_db, current_user_key(), budget_index)
     return redirect(url_for("budgeting"))
 
 
@@ -730,8 +731,8 @@ def add_goal():
     elif deadline_text and (deadline is None or deadline < today()):
         flash("Please pick a target date that hasn't passed.")
     else:
-        storage.add_goal(db, current_user_key(), name[:60], round(target, 2),
-                         deadline.isoformat() if deadline else None, today())
+        storage.add_postgres_goal(postgres_db, current_user_key(), name[:60], round(target, 2),
+                                  deadline, today())
     return redirect(url_for("budgeting"))
 
 
@@ -742,11 +743,11 @@ def add_to_goal(goal_id):
     if amount is None:
         flash("Please enter an amount above $0.")
         return redirect(url_for("budgeting"))
-    goal = storage.add_to_goal(db, user, goal_id, round(amount, 2), today())
+    goal = storage.add_to_postgres_goal(postgres_db, user, goal_id, round(amount, 2), today())
     if goal is None:
         return "Goal not found.", 404
     if goal["just_completed"]:
-        if points.award(db, user, "goal", str(goal_id), today()):
+        if goal["awarded"]:  # awarded in the same transaction as the update
             flash(f"Goal complete: {goal['name']}! +{points.RULES['goal']['points']} points.")
         else:
             flash(f"Goal complete: {goal['name']}! (Goal points are limited to one per month.)")
@@ -758,7 +759,7 @@ def delete_goal(goal_id):
     if request.form.get("confirm") != "yes":  # SRS 12.2.3
         flash("Please confirm that you want to delete this goal.")
         return redirect(url_for("budgeting"))
-    if not storage.delete_goal(db, current_user_key(), goal_id):
+    if not storage.delete_postgres_goal(postgres_db, current_user_key(), goal_id):
         return "Goal not found.", 404
     flash("Goal deleted.")
     return redirect(url_for("budgeting"))
@@ -779,10 +780,10 @@ def bills_for_month(user, first, now):
     past due) or upcoming. Months before a subscription's current bill show
     only bills that were marked paid."""
     days_in_month = calendar.monthrange(first.year, first.month)[1]
-    paid_dates = {(row["subscription_id"], row["due_date"]) for row in db.query(
-        "SELECT subscription_id, due_date FROM bill_payments WHERE user_key = ?", (user,))}
+    paid_dates = {(row["subscription_id"], row["due_date"].isoformat()) for row in postgres_db.query(
+        "SELECT subscription_id, due_date FROM public.bill_payments WHERE user_key = %s", (user,))}
     bills = []
-    for sub in storage.list_subscriptions(db, user):
+    for sub in storage.list_postgres_subscriptions(postgres_db, user):
         next_due = date.fromisoformat(sub["due_date"])
         due = first.replace(day=min(next_due.day, days_in_month))
         if (sub["id"], due.isoformat()) in paid_dates:
@@ -837,13 +838,9 @@ def reminders():
 # Social: friends and the leaderboard (FR-7, 11.1.5)
 # ---------------------------------------------------------------------------
 
-def lookup_username(name):
-    """The real spelling of an existing username, or None."""
-    found = storage.find_username(db, name)
-    dev = get_dev_account()
-    if not found and dev and dev["username"].lower() == name.lower():
-        found = dev["username"]
-    return found
+def lookup_profile(name):
+    """{"id", "username"} for an existing username (any case), or None."""
+    return storage.find_postgres_profile(postgres_db, name)
 
 
 @app.route("/social")
@@ -851,11 +848,7 @@ def social():
     user = current_user_key()
 
     # Retrieve leaderboard information from Supabase.
-    board = points.leaderboard_postgres(
-        postgres_db,
-        user,
-        []
-    )
+    board = friends_leaderboard(user)
 
     me = next(
         (row for row in board if row["is_you"]),
@@ -875,8 +868,8 @@ def social():
         friends=friends,
         current_user=me,
         leaderboard=board,
-        incoming=[],
-        outgoing=[],
+        incoming=storage.postgres_incoming_requests(postgres_db, user),
+        outgoing=storage.postgres_outgoing_requests(postgres_db, user),
         rules=points.RULES,
         awards=points.recent_awards_postgres(
             postgres_db, user
@@ -891,15 +884,16 @@ def social():
 def add_friend():
     user = current_user_key()
     name = request.form.get("username", "").strip()
-    other = lookup_username(name) if name else None
+    profile = lookup_profile(name) if name else None
     if not name:
         flash("Enter a username to send a friend request.")
-    elif other is None:
+    elif profile is None:
         flash(f"No user called {name[:30]} was found.")
-    elif other == user:
+    elif profile["id"] == str(user):
         flash("You can't add yourself as a friend.")
     else:
-        result = storage.send_friend_request(db, user, other)
+        other = profile["username"]
+        result = storage.send_postgres_friend_request(postgres_db, user, profile["id"])
         flash({"sent": f"Friend request sent to {other}.",
                "accepted": f"You and {other} are now friends.",
                "exists": f"You already have a request or friendship with {other}."}[result])
@@ -908,7 +902,8 @@ def add_friend():
 
 @app.route("/social/friends/<username>/accept", methods=["POST"])
 def accept_friend(username):
-    if storage.accept_friend_request(db, current_user_key(), username):
+    profile = lookup_profile(username)
+    if profile and storage.accept_postgres_friend_request(postgres_db, current_user_key(), profile["id"]):
         flash(f"You and {username} are now friends.")
     else:
         flash("That friend request no longer exists.")
@@ -918,7 +913,8 @@ def accept_friend(username):
 @app.route("/social/friends/<username>/remove", methods=["POST"])
 def remove_friend(username):
     """Declines a request, cancels one you sent, or removes a friend."""
-    if storage.remove_friendship(db, current_user_key(), username):
+    profile = lookup_profile(username)
+    if profile and storage.remove_postgres_friendship(postgres_db, current_user_key(), profile["id"]):
         flash(f"{username} removed.")
     return redirect(url_for("social"))
 
@@ -960,6 +956,9 @@ def register():
             username, email, password, confirm_password
         )
 
+        if not error and storage.find_postgres_profile(postgres_db, username):
+            error = "That username is taken. Try a different one."
+
         if not error:
             try:
                 client = get_supabase_client()
@@ -979,10 +978,18 @@ def register():
                 else:
                     error = "Registration failed. Please try again."
 
+            except AuthApiError as exc:
+                app.logger.warning(
+                    "Supabase registration failed: %s (status=%s, code=%s): %s",
+                    type(exc).__name__, exc.status, exc.code, exc.message
+                )
+                error = SIGNUP_ERRORS.get(
+                    exc.code or "", "Registration failed. Please try again later."
+                )
             except Exception as exc:
                 app.logger.warning(
-                    "Supabase registration failed: %s",
-                    type(exc).__name__
+                    "Supabase registration failed: %s: %s",
+                    type(exc).__name__, exc
                 )
                 error = "Registration failed. Please try again later."
 
@@ -991,6 +998,21 @@ def register():
         error=error,
         success=success
     )
+
+
+# What the person sees for each Supabase sign-up error code. The raw message
+# only goes to the server log.
+SIGNUP_ERRORS = {
+    "user_already_exists": "An account with that email already exists. Try logging in instead.",
+    "email_exists": "An account with that email already exists. Try logging in instead.",
+    "email_address_invalid": "Please use a real email address you can receive mail at.",
+    "email_address_not_authorized": "Sign-up emails can't be sent to that address yet. Try another email.",
+    "over_email_send_rate_limit": "Too many sign-up emails were sent recently. Please try again in an hour.",
+    "over_request_rate_limit": "Too many sign-up attempts. Please wait a few minutes and try again.",
+    "weak_password": "That password is too weak. Use a longer one with a mix of letters, numbers and symbols.",
+    "signup_disabled": "New sign-ups are turned off right now.",
+    "unexpected_failure": "That username may already be taken. Try a different one.",
+}
 
 
 def validate_registration(username, email, password, confirm_password):
@@ -1060,7 +1082,7 @@ def load_bank_data(sync):
         return data
     if sync and data["items"] and not data["errors"]:
         try:
-            points.record_sync_day(db, user, today())  # "Track expenses for 7 days"
+            points.record_sync_day_postgres(postgres_db, user, today())  # "Track expenses for 7 days"
         except Exception:
             app.logger.exception("Recording the sync day failed")
     return data

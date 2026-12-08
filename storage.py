@@ -12,6 +12,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
 import points
@@ -513,6 +514,53 @@ def remove_budget_at(db, user, index):
 def set_budget_spent(db, user, budget_id, spent):
     db.execute("UPDATE budgets SET spent = ? WHERE id = ? AND user_key = ?", (spent, budget_id, user))
 
+# ---- Budgets in Supabase (public.budgets) ----------------------------
+
+def _plain_row(row):
+    """Decimal -> float and date -> ISO string, so templates and sums behave
+    like they did with SQLite rows."""
+    for key, value in row.items():
+        if isinstance(value, Decimal):
+            row[key] = float(value)
+        elif isinstance(value, (date, datetime)):
+            row[key] = value.isoformat()
+    return row
+
+
+def list_postgres_budgets(db, user):
+    rows = db.query("SELECT id, user_key, category, amount_limit, spent FROM public.budgets "
+                    "WHERE user_key = %s ORDER BY id", (user,))
+    for row in rows:
+        _plain_row(row)
+        row["limit"] = row["amount_limit"]
+    return rows
+
+
+def postgres_budget_exists(db, user, category):
+    return bool(db.one("SELECT 1 AS x FROM public.budgets "
+                       "WHERE user_key = %s AND lower(category) = lower(%s)", (user, category)))
+
+
+def add_postgres_budget(db, user, category, limit, spent=0.0):
+    """Returns False if the user already has a budget with that name
+    (the unique index catches two sign-ups racing each other)."""
+    try:
+        db.execute("INSERT INTO public.budgets (user_key, category, amount_limit, spent) "
+                   "VALUES (%s, %s, %s, %s)", (user, category, limit, spent))
+    except psycopg.errors.UniqueViolation:
+        return False
+    return True
+
+
+def remove_postgres_budget_at(db, user, index):
+    """Removes the budget at this position in list_postgres_budgets."""
+    rows = list_postgres_budgets(db, user)
+    if 0 <= index < len(rows):
+        db.execute("DELETE FROM public.budgets WHERE id = %s AND user_key = %s",
+                   (rows[index]["id"], user))
+        return True
+    return False
+
 
 # ======================================================================
 # Savings goals
@@ -551,6 +599,52 @@ def add_to_goal(db, user, goal_id, amount, today):
 
 def delete_goal(db, user, goal_id):
     _, count = db.execute("DELETE FROM savings_goals WHERE id = ? AND user_key = ?", (goal_id, user))
+    return count > 0
+
+# ---- Savings goals in Supabase (public.savings_goals) ----------------
+
+def list_postgres_goals(db, user):
+    rows = db.query("SELECT * FROM public.savings_goals WHERE user_key = %s "
+                    "ORDER BY completed_on IS NOT NULL, id", (user,))
+    return [_plain_row(r) for r in rows]
+
+
+def add_postgres_goal(db, user, name, target, deadline, today):
+    row, _ = db.execute(
+        "INSERT INTO public.savings_goals (user_key, name, target, deadline, created_on) "
+        "VALUES (%s, %s, %s, %s, %s) RETURNING id", (user, name, target, deadline, today))
+    return row["id"] if row else None
+
+
+def add_to_postgres_goal(db, user, goal_id, amount, today):
+    """Adds money to a goal. The first time it reaches its target it is marked
+    complete and the goal points are awarded, all in one transaction.
+    Returns None if the goal isn't the user's, else the goal with
+    just_completed and awarded set."""
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.savings_goals WHERE id = %s AND user_key = %s "
+                        "FOR UPDATE", (goal_id, user))
+            goal = cur.fetchone()
+            if goal is None:
+                return None
+            saved = round(float(goal["saved"]) + amount, 2)
+            just_completed = goal["completed_on"] is None and saved >= float(goal["target"])
+            completed_on = today if just_completed else goal["completed_on"]
+            cur.execute("UPDATE public.savings_goals SET saved = %s, completed_on = %s "
+                        "WHERE id = %s AND user_key = %s", (saved, completed_on, goal_id, user))
+            awarded = False
+            if just_completed:
+                awarded = points.award_postgres_cursor(cur, user, "goal", str(goal_id), today)
+    goal.update(saved=saved, completed_on=completed_on)
+    _plain_row(goal)
+    goal.update(just_completed=just_completed, awarded=awarded)
+    return goal
+
+
+def delete_postgres_goal(db, user, goal_id):
+    _, count = db.execute("DELETE FROM public.savings_goals WHERE id = %s AND user_key = %s",
+                          (goal_id, user))
     return count > 0
 
 
@@ -607,6 +701,75 @@ def outgoing_requests(db, user):
     return [r["addressee"] for r in db.query(
         "SELECT addressee FROM friendships WHERE requester = ? AND status = 'pending' ORDER BY created_at",
         (user,))]
+
+
+# ---- Friends in Supabase (public.friendships, keyed by profile id) ----
+
+def find_postgres_profile(db, name):
+    """{"id", "username"} for a username typed in any case, or None."""
+    row = db.one("SELECT id, username FROM public.profiles WHERE lower(username) = lower(%s)",
+                 (name,))
+    if row:
+        row["id"] = str(row["id"])
+    return row
+
+
+def send_postgres_friend_request(db, user, other):
+    """Returns 'sent', 'accepted' (they had already asked you), or 'exists'.
+    One transaction, so two people asking each other at once can't both win."""
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        ("friends:" + ":".join(sorted([str(user), str(other)])),))
+            cur.execute("SELECT requester, status FROM public.friendships "
+                        "WHERE (requester = %s AND addressee = %s) OR (requester = %s AND addressee = %s)",
+                        (user, other, other, user))
+            row = cur.fetchone()
+            if row:
+                if row["status"] == "pending" and str(row["requester"]) == str(other):
+                    cur.execute("UPDATE public.friendships SET status = 'accepted' "
+                                "WHERE requester = %s AND addressee = %s", (other, user))
+                    return "accepted"
+                return "exists"
+            cur.execute("INSERT INTO public.friendships (requester, addressee, status) "
+                        "VALUES (%s, %s, 'pending')", (user, other))
+            return "sent"
+
+
+def accept_postgres_friend_request(db, user, requester):
+    _, count = db.execute("UPDATE public.friendships SET status = 'accepted' "
+                          "WHERE requester = %s AND addressee = %s AND status = 'pending'",
+                          (requester, user))
+    return count > 0
+
+
+def remove_postgres_friendship(db, user, other):
+    """Declines a request, cancels one you sent, or removes a friend."""
+    _, count = db.execute("DELETE FROM public.friendships WHERE (requester = %s AND addressee = %s) "
+                          "OR (requester = %s AND addressee = %s)", (user, other, other, user))
+    return count > 0
+
+
+def postgres_friends_of(db, user):
+    """Profile ids of the user's accepted friends."""
+    rows = db.query("SELECT CASE WHEN requester = %s THEN addressee ELSE requester END AS id "
+                    "FROM public.friendships WHERE status = 'accepted' "
+                    "AND (requester = %s OR addressee = %s)", (user, user, user))
+    return [str(r["id"]) for r in rows]
+
+
+def postgres_incoming_requests(db, user):
+    """Usernames of people waiting for the user to accept, oldest first."""
+    return [r["username"] for r in db.query(
+        "SELECT p.username FROM public.friendships f JOIN public.profiles p ON p.id = f.requester "
+        "WHERE f.addressee = %s AND f.status = 'pending' ORDER BY f.created_at", (user,))]
+
+
+def postgres_outgoing_requests(db, user):
+    """Usernames the user has asked and who haven't answered yet."""
+    return [r["username"] for r in db.query(
+        "SELECT p.username FROM public.friendships f JOIN public.profiles p ON p.id = f.addressee "
+        "WHERE f.requester = %s AND f.status = 'pending' ORDER BY f.created_at", (user,))]
 
 
 def find_postgres_user_by_username(db, username):
