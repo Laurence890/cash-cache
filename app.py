@@ -774,28 +774,62 @@ def parse_month(text, default):
 
 
 def bills_for_month(user, first, now):
-    """Each subscription's bill in the month starting at `first`, with a status:
-    paid (a payment was recorded for that due date), overdue (the current bill,
-    past due) or upcoming. Months before a subscription's current bill show
-    only bills that were marked paid."""
+    """Each subscription's bill in the month starting at first."""
+
     days_in_month = calendar.monthrange(first.year, first.month)[1]
-    paid_dates = {(row["subscription_id"], row["due_date"]) for row in db.query(
-        "SELECT subscription_id, due_date FROM bill_payments WHERE user_key = ?", (user,))}
+
+    # Retrieve paid bills from Supabase PostgreSQL.
+    paid_dates = {
+        (row["subscription_id"], str(row["due_date"]))
+        for row in postgres_db.query(
+            """
+            SELECT subscription_id, due_date
+            FROM public.bill_payments
+            WHERE user_key = %s
+            """,
+            (user,)
+        )
+    }
+
     bills = []
-    for sub in storage.list_subscriptions(db, user):
+
+    # Retrieve subscriptions from the same database as the bills page.
+    subscriptions = storage.list_postgres_subscriptions(
+        postgres_db, user
+    )
+
+    for sub in subscriptions:
         next_due = date.fromisoformat(sub["due_date"])
-        due = first.replace(day=min(next_due.day, days_in_month))
+
+        due = first.replace(
+            day=min(next_due.day, days_in_month)
+        )
+
         if (sub["id"], due.isoformat()) in paid_dates:
             status = "paid"
+
         elif due < next_due:
             continue
+
         elif due == next_due and due < now:
             status = "overdue"
+
         else:
             status = "upcoming"
-        bills.append({"name": sub["name"], "cost": sub["cost"], "due": due, "status": status,
-                      "category": sub["category_label"], "icon": sub["category_icon"]})
-    bills.sort(key=lambda b: (b["due"], b["name"].lower()))
+
+        bills.append({
+            "name": sub["name"],
+            "cost": sub["cost"],
+            "due": due,
+            "status": status,
+            "category": sub["category_label"],
+            "icon": sub["category_icon"]
+        })
+
+    bills.sort(
+        key=lambda b: (b["due"], b["name"].lower())
+    )
+
     return bills
 
 
