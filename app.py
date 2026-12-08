@@ -57,11 +57,12 @@ if not os.environ.get("FLASK_SECRET_KEY"):
 # Database (SQLite file, see storage.py) and Plaid. Plaid pieces are None until
 # their env vars are set, and the app runs without them (TC-09.0.4).
 # ---------------------------------------------------------------------------
-db = storage.Database.from_env()               # CASHCACHE_DB
-plaid_client = plaid.PlaidClient.from_env()   # PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV
-plaid_cipher = plaid.TokenCipher.from_env()   # PLAID_TOKEN_KEY
-plaid_store = plaid.PlaidStore(db)
-postgres_db = storage.PostgresDatabase.from_env() #postgres database connection
+db = storage.Database.from_env()
+postgres_db = storage.PostgresDatabase.from_env()
+
+plaid_client = plaid.PlaidClient.from_env()
+plaid_cipher = plaid.TokenCipher.from_env()
+plaid_store = plaid.PlaidStore(postgres_db)
 
 def plaid_ready():
     return bool(plaid_client and plaid_cipher and plaid_store)
@@ -471,7 +472,18 @@ def home():
         comparison = plaid.compare_months(bank["transactions"], today())  # FR-4
 
     budgets, from_bank = budget_rows(user, bank["transactions"])
-    total_limit, total_spent, remaining = budget_totals(budgets)
+
+    total_limit, budget_spent, _ = budget_totals(budgets)
+
+    if from_bank:
+        total_spent = plaid.spending_in_month(
+            bank["transactions"],
+            today().strftime("%Y-%m")
+        )
+    else:
+        total_spent = budget_spent
+
+    remaining = total_limit - total_spent
     points.check_budget(db, user, budgets, bank["transactions"], today())
 
     # Drawn per request into the page: no shared image file (see charts.py).

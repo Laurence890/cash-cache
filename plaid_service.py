@@ -195,100 +195,240 @@ class TokenCipher:
 # ======================================================================
 
 class PlaidStore:
-    """Bank data for each user. Only the Flask server reads this database, and
-    access tokens are stored encrypted (TokenCipher)."""
+    """Bank data stored in Supabase PostgreSQL."""
 
     def __init__(self, db):
         self.db = db
 
-    # ---- items (one per bank login) -------------------------------------
+    # ---- items ---------------------------------------------------------
+
     def save_item(self, user, item_id, access_token_enc, institution_id, institution_name):
         self.db.execute(
-            "INSERT INTO plaid_items (item_id, user_key, access_token_enc, institution_id, "
-            "institution_name, cursor, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?) "
-            "ON CONFLICT (item_id) DO UPDATE SET user_key = excluded.user_key, "
-            "access_token_enc = excluded.access_token_enc, institution_id = excluded.institution_id, "
-            "institution_name = excluded.institution_name, cursor = NULL, updated_at = excluded.updated_at",
-            (item_id, user, access_token_enc, institution_id, institution_name, now_iso()))
+            """
+            INSERT INTO public.plaid_items
+                (item_id, user_key, access_token_enc, institution_id,
+                 institution_name, cursor, updated_at)
+            VALUES (%s, %s, %s, %s, %s, NULL, %s)
+            ON CONFLICT (item_id) DO UPDATE SET
+                access_token_enc = EXCLUDED.access_token_enc,
+                institution_id = EXCLUDED.institution_id,
+                institution_name = EXCLUDED.institution_name,
+                cursor = NULL,
+                updated_at = EXCLUDED.updated_at
+            WHERE public.plaid_items.user_key = EXCLUDED.user_key
+            """,
+            (item_id, user, access_token_enc, institution_id,
+             institution_name, now_iso())
+        )
 
     def get_items(self, user):
-        return self.db.query("SELECT * FROM plaid_items WHERE user_key = ? ORDER BY updated_at", (user,))
+        return self.db.query(
+            """
+            SELECT *
+            FROM public.plaid_items
+            WHERE user_key = %s
+            ORDER BY updated_at
+            """,
+            (user,)
+        )
 
     def get_item(self, user, item_id):
-        return self.db.one("SELECT * FROM plaid_items WHERE user_key = ? AND item_id = ?", (user, item_id))
+        return self.db.one(
+            """
+            SELECT *
+            FROM public.plaid_items
+            WHERE user_key = %s AND item_id = %s
+            """,
+            (user, item_id)
+        )
 
-    def set_cursor(self, item_id, cursor):
-        self.db.execute("UPDATE plaid_items SET cursor = ?, updated_at = ? WHERE item_id = ?",
-                        (cursor, now_iso(), item_id))
+    def set_cursor(self, user, item_id, cursor):
+        self.db.execute(
+            """
+            UPDATE public.plaid_items
+            SET cursor = %s, updated_at = %s
+            WHERE user_key = %s AND item_id = %s
+            """,
+            (cursor, now_iso(), user, item_id)
+        )
 
     def delete_item(self, user, item_id):
-        """Deletes the item with its accounts and transactions (SRS 12.2.4)."""
+        """Deletes the item and its associated accounts and transactions."""
         with self.db.connect() as conn:
-            conn.execute("DELETE FROM plaid_transactions WHERE user_key = ? AND account_id IN "
-                         "(SELECT account_id FROM plaid_accounts WHERE item_id = ? AND user_key = ?)",
-                         (user, item_id, user))
-            conn.execute("DELETE FROM plaid_accounts WHERE item_id = ? AND user_key = ?", (item_id, user))
-            conn.execute("DELETE FROM plaid_items WHERE item_id = ? AND user_key = ?", (item_id, user))
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM public.plaid_transactions
+                    WHERE user_key = %s
+                    AND account_id IN (
+                        SELECT account_id
+                        FROM public.plaid_accounts
+                        WHERE item_id = %s AND user_key = %s
+                    )
+                    """,
+                    (user, item_id, user)
+                )
+
+                cur.execute(
+                    """
+                    DELETE FROM public.plaid_accounts
+                    WHERE item_id = %s AND user_key = %s
+                    """,
+                    (item_id, user)
+                )
+
+                cur.execute(
+                    """
+                    DELETE FROM public.plaid_items
+                    WHERE item_id = %s AND user_key = %s
+                    """,
+                    (item_id, user)
+                )
 
     # ---- accounts ------------------------------------------------------
+
     def upsert_accounts(self, user, item_id, institution_name, accounts, updated):
-        rows = [(
-            a["account_id"], item_id, user, institution_name, a.get("name") or "",
-            a.get("mask"), a.get("type"), a.get("subtype"),
-            (a.get("balances") or {}).get("current"),
-            (a.get("balances") or {}).get("available"),
-            (a.get("balances") or {}).get("iso_currency_code"),
-            updated,
-        ) for a in accounts]
+        rows = [
+            (
+                a["account_id"],
+                item_id,
+                user,
+                institution_name,
+                a.get("name") or "",
+                a.get("mask"),
+                a.get("type"),
+                a.get("subtype"),
+                (a.get("balances") or {}).get("current"),
+                (a.get("balances") or {}).get("available"),
+                (a.get("balances") or {}).get("iso_currency_code"),
+                updated,
+            )
+            for a in accounts
+        ]
+
         if rows:
             self.db.executemany(
-                "INSERT INTO plaid_accounts (account_id, item_id, user_key, institution_name, name, mask, "
-                "type, subtype, balance_current, balance_available, iso_currency_code, last_updated) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id) DO UPDATE SET "
-                "item_id = excluded.item_id, user_key = excluded.user_key, "
-                "institution_name = excluded.institution_name, name = excluded.name, mask = excluded.mask, "
-                "type = excluded.type, subtype = excluded.subtype, "
-                "balance_current = excluded.balance_current, balance_available = excluded.balance_available, "
-                "iso_currency_code = excluded.iso_currency_code, last_updated = excluded.last_updated",
-                rows)
+                """
+                INSERT INTO public.plaid_accounts
+                    (account_id, item_id, user_key, institution_name,
+                     name, mask, type, subtype, balance_current,
+                     balance_available, iso_currency_code, last_updated)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (account_id) DO UPDATE SET
+                    item_id = EXCLUDED.item_id,
+                    user_key = EXCLUDED.user_key,
+                    institution_name = EXCLUDED.institution_name,
+                    name = EXCLUDED.name,
+                    mask = EXCLUDED.mask,
+                    type = EXCLUDED.type,
+                    subtype = EXCLUDED.subtype,
+                    balance_current = EXCLUDED.balance_current,
+                    balance_available = EXCLUDED.balance_available,
+                    iso_currency_code = EXCLUDED.iso_currency_code,
+                    last_updated = EXCLUDED.last_updated
+                """,
+                rows
+            )
 
     def get_accounts(self, user):
-        return self.db.query("SELECT * FROM plaid_accounts WHERE user_key = ? "
-                             "ORDER BY institution_name, name", (user,))
+        rows = self.db.query(
+            """
+            SELECT *
+            FROM public.plaid_accounts
+            WHERE user_key = %s
+            ORDER BY institution_name, name
+            """,
+            (user,)
+        )
+
+        # psycopg returns NUMERIC columns as Decimal.
+        for row in rows:
+            if row["balance_current"] is not None:
+                row["balance_current"] = float(row["balance_current"])
+            if row["balance_available"] is not None:
+                row["balance_available"] = float(row["balance_available"])
+
+        return rows
 
     # ---- transactions --------------------------------------------------
+
     def apply_transactions(self, user, added, modified, removed):
-        rows = [(
-            t["transaction_id"], t["account_id"], user, float(t["amount"]), str(t["date"]),
-            t.get("name") or "", t.get("merchant_name"),
-            ((t.get("personal_finance_category") or {}).get("primary")
-             or ", ".join(t.get("category") or []) or None),
-            int(bool(t.get("pending"))), t.get("pending_transaction_id"),
-        ) for t in list(added) + list(modified)]
+        rows = [
+            (
+                t["transaction_id"],
+                t["account_id"],
+                user,
+                float(t["amount"]),
+                str(t["date"]),
+                t.get("name") or "",
+                t.get("merchant_name"),
+                (
+                    (t.get("personal_finance_category") or {}).get("primary")
+                    or ", ".join(t.get("category") or [])
+                    or None
+                ),
+                bool(t.get("pending")),
+                t.get("pending_transaction_id"),
+            )
+            for t in list(added) + list(modified)
+        ]
+
         if rows:
             self.db.executemany(
-                "INSERT INTO plaid_transactions (transaction_id, account_id, user_key, amount, date, name, "
-                "merchant_name, category, pending, pending_transaction_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (transaction_id) DO UPDATE SET "
-                "account_id = excluded.account_id, amount = excluded.amount, date = excluded.date, "
-                "name = excluded.name, merchant_name = excluded.merchant_name, "
-                "category = excluded.category, pending = excluded.pending, "
-                "pending_transaction_id = excluded.pending_transaction_id "
-                "WHERE plaid_transactions.user_key = excluded.user_key",
-                rows)
-        ids = [(user, r["transaction_id"]) for r in removed if r.get("transaction_id")]
+                """
+                INSERT INTO public.plaid_transactions
+                    (transaction_id, account_id, user_key, amount, date,
+                     name, merchant_name, category, pending,
+                     pending_transaction_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (transaction_id) DO UPDATE SET
+                    account_id = EXCLUDED.account_id,
+                    amount = EXCLUDED.amount,
+                    date = EXCLUDED.date,
+                    name = EXCLUDED.name,
+                    merchant_name = EXCLUDED.merchant_name,
+                    category = EXCLUDED.category,
+                    pending = EXCLUDED.pending,
+                    pending_transaction_id = EXCLUDED.pending_transaction_id
+                WHERE public.plaid_transactions.user_key = EXCLUDED.user_key
+                """,
+                rows
+            )
+
+        ids = [
+            (user, r["transaction_id"])
+            for r in removed
+            if r.get("transaction_id")
+        ]
+
         if ids:
-            self.db.executemany("DELETE FROM plaid_transactions WHERE user_key = ? AND transaction_id = ?", ids)
+            self.db.executemany(
+                """
+                DELETE FROM public.plaid_transactions
+                WHERE user_key = %s AND transaction_id = %s
+                """,
+                ids
+            )
 
     def get_transactions(self, user, limit=None):
-        sql = "SELECT * FROM plaid_transactions WHERE user_key = ? ORDER BY date DESC, transaction_id"
+        sql = """
+            SELECT *
+            FROM public.plaid_transactions
+            WHERE user_key = %s
+            ORDER BY date DESC, transaction_id
+        """
         params = (user,)
+
         if limit:
-            sql += " LIMIT ?"
+            sql += " LIMIT %s"
             params = (user, int(limit))
+
         rows = self.db.query(sql, params)
+
         for row in rows:
             row["pending"] = bool(row["pending"])
+            row["amount"] = float(row["amount"])
+
         return rows
 
 
@@ -322,7 +462,7 @@ def sync_user(client, store, cipher, user):
                                   client.get_accounts(token), now_iso())
             sync = client.sync_transactions(token, item.get("cursor"))
             store.apply_transactions(user, sync["added"], sync["modified"], sync["removed"])
-            store.set_cursor(item["item_id"], sync["next_cursor"])
+            store.set_cursor(user, item["item_id"], sync["next_cursor"])
         except PlaidError as exc:
             log.warning("Plaid sync failed for item %s: %s (request_id=%s)",
                         item.get("item_id"), exc.error_code, exc.request_id)
