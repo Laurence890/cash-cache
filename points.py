@@ -5,6 +5,7 @@ pays out twice. Self-reported actions (savings goals, bills) also have a
 monthly cap, so points can't be farmed by adding fake goals or bills.
 """
 from datetime import timedelta
+from decimal import Decimal
 
 import plaid_service as plaid
 
@@ -281,3 +282,44 @@ def record_sync_day_postgres(db, user, today):
                 )
 
             return awarded
+
+def check_budget_postgres(db, user, budgets, transactions, today):
+    """Award 150 points for staying within last month's budget."""
+
+    limit = sum(
+        (Decimal(str(b["amount_limit"])) for b in budgets),
+        Decimal("0")
+    )
+
+    if limit <= 0:
+        return False
+
+    month = previous_month(today)
+
+    in_month = [
+        t for t in transactions
+        if str(t["date"]).startswith(month)
+    ]
+
+    if not in_month:
+        return False
+
+    spent = sum(
+        (
+            Decimal(str(t["amount"]))
+            for t in in_month
+            if plaid.is_expense(t)
+        ),
+        Decimal("0")
+    )
+
+    if spent <= limit:
+        return award_postgres(
+            db,
+            user,
+            "budget",
+            month,
+            today
+        )
+
+    return False
