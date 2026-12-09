@@ -424,7 +424,7 @@ kept in mind when comparing the diagrams directly to the raw source code.
 
 ## 9. Known Source Version Limitations
 
-The supplied app.py references storage.PostgresDatabase and
+The supplied app.py references storage. PostgresDatabase and
 PostgreSQL-specific storage/points functions, such as
 list_postgres_budgets and leaderboard_postgres. These are absent
 from the supplied storage.py and points.py versions, which use
