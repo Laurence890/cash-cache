@@ -55,8 +55,8 @@ if not os.environ.get("FLASK_SECRET_KEY"):
     app.logger.warning("FLASK_SECRET_KEY is not set; sessions will end when the server restarts.")
 
 # ---------------------------------------------------------------------------
-# Database (SQLite file, see storage.py) and Plaid. Plaid pieces are None until
-# their env vars are set, and the app runs without them (TC-09.0.4).
+# Database (Supabase PostgreSQL, see storage.py) and Plaid. Plaid pieces are
+# None until their env vars are set, and the app runs without them (TC-09.0.4).
 # ---------------------------------------------------------------------------
 db = storage.Database.from_env()               # CASHCACHE_DB
 plaid_client = plaid.PlaidClient.from_env()   # PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV
@@ -228,6 +228,9 @@ def require_login():
     if not expires_at or time.time() >= expires_at:
         session.clear()
         return redirect(url_for("login"))
+
+    if hasattr(db, "ensure_schema"):
+        db.ensure_schema()
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +521,64 @@ def parse_date(text):
         return None
 
 
+    except Exception as e:
+        print(f"Error loading dashboard: {e}")
+        flash("An error occurred loading your dashboard.", "error")
+        return redirect(url_for('login'))
+
+BILL_FREQUENCY_MULTIPLIER = {"weekly": 4, "biweekly": 2, "monthly": 1}
+
+
+def sync_recurring_bills_and_budget(user, ensure_bills_budget=True):
+    """Detect recurring expenses, record/update bills, create 'Bills' budget if needed,
+    and tag unassigned suspected recurring transactions to 'Bills'.
+    Never overrides user-entered due dates or user-selected transaction budgets.
+    """
+    transactions = plaid_store.get_transactions(user, limit=None)
+    detected = plaid.detect_recurring_expenses(transactions)
+    if not detected:
+        return {"detected_count": 0, "tagged_count": 0, "bills_budget_created": False}
+
+    for item in detected:
+        storage.upsert_auto_recurring_bill(
+            db,
+            user,
+            source_key=item["source_key"],
+            name=item["name"],
+            cost=item["cost"],
+            due_date=item["due_date"],
+            category=item["category"],
+            frequency=item["frequency"],
+        )
+
+    budgets = storage.list_budgets(db, user)
+    bills_budget = next((b for b in budgets if b["category"].lower() == "bills"), None)
+    bills_budget_created = False
+    bills_name = None
+
+    if bills_budget is None and ensure_bills_budget:
+        monthly_total = round(
+            sum(item["cost"] * BILL_FREQUENCY_MULTIPLIER.get(item["frequency"], 1) for item in detected),
+            2,
+        )
+        storage.add_budget(db, user, "Bills", max(monthly_total, 1.0))
+        bills_name = "Bills"
+        bills_budget_created = True
+    elif bills_budget is not None:
+        bills_name = bills_budget["category"]
+
+    tagged_count = 0
+    if bills_name:
+        tx_ids = [tx_id for item in detected for tx_id in item["transaction_ids"]]
+        tagged_count = plaid_store.assign_untagged_transactions_budget(user, tx_ids, bills_name)
+
+    return {
+        "detected_count": len(detected),
+        "tagged_count": tagged_count,
+        "bills_budget_created": bills_budget_created,
+    }
+
+
 @app.route("/subscriptions", methods=["GET", "POST"])
 @app.route("/bills", methods=["GET", "POST"])
 def subscriptions():
@@ -548,7 +609,10 @@ def subscriptions():
                 form["name"][:100],
                 round(cost, 2),
                 due.isoformat(),
-                category=category
+                category=category,
+                source_key=plaid._normalize_source(form["name"]),
+                is_auto=False,
+                due_date_locked=True,
             )
 
             return redirect(
@@ -571,7 +635,10 @@ def subscriptions():
         postgres_db, user
     )
 
-    total_cost = sum(item["cost"] for item in rows)
+    total_cost = sum(
+        item["cost"] * BILL_FREQUENCY_MULTIPLIER.get(item.get("frequency"), 1)
+        for item in rows
+    )
 
     groups = []
 
@@ -587,7 +654,10 @@ def subscriptions():
                 "label": label,
                 "icon": icon,
                 "bills": items,
-                "total": sum(r["cost"] for r in items)
+                "total": sum(
+                    r["cost"] * BILL_FREQUENCY_MULTIPLIER.get(r.get("frequency"), 1)
+                    for r in items
+                )
             })
 
     selected = request.args.get("type", "")
@@ -629,6 +699,19 @@ def remove_subscription(subscription_id):
 
     return redirect(url_for("subscriptions"))
 
+
+@app.route("/subscriptions/<int:sub_id>/due-date", methods=["POST"])
+def update_bill_due_date(sub_id):
+    """Let a user edit a bill's due date (locking it against auto-detection overrides)."""
+    user = current_user_key()
+    due = parse_date(request.form.get("due_date", ""))
+    if due is None:
+        flash("Enter a valid due date.")
+        return redirect(url_for("subscriptions"))
+    if not storage.update_postgres_subscription_due_date(db, user, sub_id, due.isoformat()):
+        return "Bill not found.", 404
+    flash("Due date updated.")
+    return redirect(url_for("subscriptions"))
 
 
 @app.route("/subscriptions/<int:sub_id>/paid", methods=["POST"])
@@ -1139,6 +1222,7 @@ def validate_registration(username, email, password, confirm_password):
 @app.route("/logout")
 def logout():
     session.clear()
+    flash("You have been successfully logged out.", "success")
     return redirect(url_for("login"))
 
 
@@ -1151,25 +1235,28 @@ PLAID_DISABLED_MESSAGE = "Bank linking isn't set up on this server yet."
 
 def load_bank_data(sync):
     """Accounts and transactions for the current user, syncing first if asked.
-    On a Plaid failure the last saved data is still returned (SRS 12.2.2)."""
+    On a Plaid failure the last saved data is still returned (SRS 12.2.2).
+    Manual/cash transactions stored in plaid_transactions are always loaded even
+    when Plaid is disabled or no bank is linked."""
     data = {"enabled": plaid_ready(), "items": [], "accounts": [], "transactions": [],
             "errors": [], "relink": []}
-    if not data["enabled"]:
-        return data
     user = current_user_key()
     try:
-        if sync:
-            result = plaid.sync_user(plaid_client, plaid_store, plaid_cipher, user)
-            data["errors"], data["relink"] = result["errors"], result["relink"]
-        data["items"] = [{"item_id": i["item_id"], "institution_name": i.get("institution_name")}
-                         for i in plaid_store.get_items(user)]
-        data["accounts"] = plaid_store.get_accounts(user)
+        if data["enabled"]:
+            if sync:
+                result = plaid.sync_user(plaid_client, plaid_store, plaid_cipher, user)
+                data["errors"], data["relink"] = result["errors"], result["relink"]
+            data["items"] = [{"item_id": i["item_id"], "institution_name": i.get("institution_name")}
+                             for i in plaid_store.get_items(user)]
+            data["accounts"] = plaid_store.get_accounts(user)
+            if sync and data["items"] and not data["errors"]:
+                sync_recurring_bills_and_budget(user, ensure_bills_budget=False)
         data["transactions"] = plaid_store.get_transactions(user, limit=None)
     except Exception:
         app.logger.exception("Loading bank data failed")
         data["errors"].append(plaid.DEFAULT_ERROR)
         return data
-    if sync and data["items"] and not data["errors"]:
+    if data["enabled"] and sync and data["items"] and not data["errors"]:
         try:
             points.record_sync_day_postgres(postgres_db, user, today())  # "Track expenses for 7 days"
         except Exception:
@@ -1199,13 +1286,315 @@ def plaid_error_response(exc, status=502):
     return jsonify({"error": plaid.friendly_message(exc), "code": exc.error_code}), status
 
 
+def _suggestion_items(user, reference_tx, budget_category):
+    """Build serializable similar-expense suggestions for a newly assigned transaction."""
+    if not reference_tx or not budget_category:
+        return []
+    all_tx = plaid_store.get_transactions(user, limit=None)
+    similar = plaid.find_similar_transactions(reference_tx, all_tx, budget_category)
+    return [
+        {
+            "transaction_id": t["transaction_id"],
+            "name": t.get("merchant_name") or t.get("name") or "Expense",
+            "date": str(t["date"]),
+            "date_display": nice_date(t["date"]),
+            "amount": float(t["amount"]),
+            "category": category_label(t.get("category")),
+        }
+        for t in similar
+    ]
+
+
 @app.route("/accounts")
 def accounts():
+    user = current_user_key()
     bank = load_bank_data(sync=True)
+    budgets = storage.list_budgets(db, user)
+    for t in bank["transactions"]:
+        t["is_expense"] = plaid.is_expense(t)
+        t["matched_budgets"] = plaid.matching_budgets(t, budgets)
+
+    valid_budget_map = {b["category"].lower(): b["category"] for b in budgets}
+
+    selected_budgets = []
+    for raw in request.args.getlist("budget"):
+        cleaned = raw.strip()
+        if cleaned == plaid.UNTAGGED_FILTER:
+            if plaid.UNTAGGED_FILTER not in selected_budgets:
+                selected_budgets.append(plaid.UNTAGGED_FILTER)
+        elif cleaned.lower() in valid_budget_map:
+            canonical = valid_budget_map[cleaned.lower()]
+            if canonical not in selected_budgets:
+                selected_budgets.append(canonical)
+
+    selected_types = []
+    for raw in request.args.getlist("type"):
+        cleaned = raw.strip().lower()
+        if cleaned in plaid.TX_TYPE_FILTER_KEYS and cleaned not in selected_types:
+            selected_types.append(cleaned)
+
+    filtered_transactions = plaid.filter_transactions(
+        bank["transactions"], budgets, selected_budgets, selected_types
+    )
+
+    pending_suggestions = None
+    saved = session.get("budget_suggestions")
+    if isinstance(saved, dict) and saved.get("budget_category") and saved.get("transaction_ids"):
+        tx_by_id = {t["transaction_id"]: t for t in bank["transactions"]}
+        items = []
+        for tx_id in saved["transaction_ids"]:
+            t = tx_by_id.get(tx_id)
+            if t and t["is_expense"] and not t.get("budget_category"):
+                items.append({
+                    "transaction_id": t["transaction_id"],
+                    "name": t.get("merchant_name") or t.get("name") or "Expense",
+                    "date": str(t["date"]),
+                    "date_display": nice_date(t["date"]),
+                    "amount": float(t["amount"]),
+                    "category": category_label(t.get("category")),
+                })
+        if items:
+            pending_suggestions = {
+                "budget_category": saved["budget_category"],
+                "source_name": saved.get("source_name") or "",
+                "items": items,
+            }
+        else:
+            session.pop("budget_suggestions", None)
+
     summary = account_summary(bank["accounts"])
     cash_total = sum(g["total"] for g in summary["groups"] if g["label"] == "Cash")
     return render_template("accounts.html", bank=bank, summary=summary, cash_total=cash_total,
+                           budgets=budgets,
+                           filtered_transactions=filtered_transactions,
+                           selected_budgets=selected_budgets,
+                           selected_types=selected_types,
+                           tx_type_filters=plaid.TX_TYPE_FILTERS,
+                           untagged_filter=plaid.UNTAGGED_FILTER,
+                           filters_active=bool(selected_budgets or selected_types),
+                           expense_categories=plaid.MANUAL_EXPENSE_CATEGORIES,
+                           today=today().isoformat(),
+                           suggestions=pending_suggestions,
                            disabled_message=PLAID_DISABLED_MESSAGE)
+
+
+@app.route("/transactions/add", methods=["POST"])
+def add_manual_transaction():
+    """Add a custom cash or manual expense mirroring Plaid's transaction format."""
+    user = current_user_key()
+    payload = request.get_json(silent=True) if request.is_json else None
+    source = payload if isinstance(payload, dict) else request.form
+
+    name = str(source.get("name") or "").strip()
+    amount = parse_amount(source.get("amount", ""))
+    tx_date = parse_date(source.get("date", "")) or (today() if not str(source.get("date") or "").strip() else None)
+    raw_category = str(source.get("category") or "OTHER").strip().upper()
+    raw_budget = str(source.get("budget_category") or "").strip()
+
+    error = ""
+    if not name:
+        error = "Enter a description or merchant name for the expense."
+    elif amount is None:
+        error = "Enter an expense amount above $0, like 12.50."
+    elif tx_date is None:
+        error = "Enter a valid expense date."
+    elif raw_category not in plaid.MANUAL_EXPENSE_CATEGORY_KEYS:
+        error = "Choose a valid expense category."
+
+    assigned_budget = None
+    if not error and raw_budget:
+        budgets = storage.list_budgets(db, user)
+        matched = next((b for b in budgets if b["category"].lower() == raw_budget.lower()), None)
+        if matched is None:
+            error = "Selected budget category was not found."
+        else:
+            assigned_budget = matched["category"]
+
+    if error:
+        if request.is_json:
+            return jsonify(error=error), 400
+        flash(error)
+        return redirect(url_for("accounts") + "#add-expense")
+
+    tx_id = plaid_store.add_manual_transaction(
+        user,
+        round(amount, 2),
+        tx_date.isoformat(),
+        name[:100],
+        category=raw_category,
+        budget_category=assigned_budget,
+    )
+    suggestions = []
+    if assigned_budget:
+        created_tx = plaid_store.get_transaction(user, tx_id)
+        suggestions = _suggestion_items(user, created_tx, assigned_budget)
+
+    if request.is_json:
+        return jsonify(ok=True, transaction_id=tx_id, suggestions=suggestions), 201
+    if suggestions:
+        session["budget_suggestions"] = {
+            "budget_category": assigned_budget,
+            "source_name": name[:100],
+            "transaction_ids": [s["transaction_id"] for s in suggestions],
+        }
+    else:
+        session.pop("budget_suggestions", None)
+    flash(f"Added expense: {name[:100]} (${amount:.2f}).")
+    return redirect(url_for("accounts"))
+
+
+@app.route("/transactions/<transaction_id>/delete", methods=["POST"])
+def delete_manual_transaction(transaction_id):
+    """Delete a user-created cash/manual expense (synced Plaid rows cannot be deleted here)."""
+    user = current_user_key()
+    if not plaid_store.delete_manual_transaction(user, transaction_id):
+        if request.is_json:
+            return jsonify(error="Manual expense not found."), 404
+        return "Manual expense not found.", 404
+    if request.is_json:
+        return jsonify(ok=True)
+    flash("Manual expense deleted.")
+    return redirect(url_for("accounts"))
+
+
+@app.route("/transactions/<transaction_id>/budget", methods=["POST"])
+def assign_transaction_budget(transaction_id):
+    """Assign or clear a custom budget category override on a Plaid transaction."""
+    user = current_user_key()
+    tx = plaid_store.get_transaction(user, transaction_id)
+    if tx is None:
+        if request.is_json:
+            return jsonify(error="Transaction not found."), 404
+        return "Transaction not found.", 404
+
+    payload = request.get_json(silent=True) if request.is_json else None
+    raw_category = (payload.get("budget_category") if isinstance(payload, dict)
+                    else request.form.get("budget_category", ""))
+    budget_category = str(raw_category or "").strip()
+
+    if budget_category == plaid.EXCLUDED_BUDGET_VALUE:
+        if not plaid.is_expense(tx):
+            msg = "Only posted expense transactions can be updated."
+            if request.is_json:
+                return jsonify(error=msg), 400
+            flash(msg)
+            return redirect(url_for("accounts"))
+        assigned = plaid.EXCLUDED_BUDGET_VALUE
+    elif budget_category:
+        if not plaid.is_expense(tx):
+            msg = "Only posted expense transactions can be assigned to a budget."
+            if request.is_json:
+                return jsonify(error=msg), 400
+            flash(msg)
+            return redirect(url_for("accounts"))
+
+        budgets = storage.list_budgets(db, user)
+        matched = next(
+            (b for b in budgets if b["category"].lower() == budget_category.lower()),
+            None,
+        )
+        if matched is None:
+            msg = "Selected budget category was not found."
+            if request.is_json:
+                return jsonify(error=msg), 400
+            flash(msg)
+            return redirect(url_for("accounts"))
+
+        assigned = matched["category"]
+    else:
+        assigned = None
+
+    plaid_store.set_transaction_budget_category(user, transaction_id, assigned)
+    should_suggest = bool(assigned and assigned != plaid.EXCLUDED_BUDGET_VALUE)
+    suggestions = _suggestion_items(user, tx, assigned) if should_suggest else []
+    source_name = tx.get("merchant_name") or tx.get("name") or ""
+
+    if request.is_json:
+        session.pop("budget_suggestions", None)
+        user_budgets = storage.list_budgets(db, user)
+        tx_after = dict(tx, budget_category=assigned)
+        return jsonify(
+            ok=True,
+            budget_category=assigned,
+            excluded=(assigned == plaid.EXCLUDED_BUDGET_VALUE),
+            in_budget=bool(plaid.matching_budgets(tx_after, user_budgets)),
+            source_name=source_name,
+            suggestions=suggestions,
+        )
+    if suggestions:
+        session["budget_suggestions"] = {
+            "budget_category": assigned,
+            "source_name": source_name,
+            "transaction_ids": [s["transaction_id"] for s in suggestions],
+        }
+    else:
+        session.pop("budget_suggestions", None)
+    if assigned == plaid.EXCLUDED_BUDGET_VALUE:
+        flash("Removed transaction from budgets.")
+    elif assigned:
+        flash(f"Assigned transaction to {assigned}.")
+    else:
+        flash("Transaction reset to automatic category.")
+    return redirect(url_for("accounts"))
+
+
+@app.route("/transactions/budget/bulk", methods=["POST"])
+def bulk_assign_transaction_budget():
+    """Assign a custom budget category to multiple suggested transactions at once."""
+    user = current_user_key()
+    payload = request.get_json(silent=True) if request.is_json else None
+    if isinstance(payload, dict):
+        budget_category = str(payload.get("budget_category") or "").strip()
+        raw_ids = payload.get("transaction_ids") or []
+    else:
+        budget_category = request.form.get("budget_category", "").strip()
+        raw_ids = request.form.getlist("transaction_ids")
+
+    budgets = storage.list_budgets(db, user)
+    matched = next(
+        (b for b in budgets if b["category"].lower() == budget_category.lower()),
+        None,
+    ) if budget_category else None
+
+    if matched is None:
+        msg = "Selected budget category was not found."
+        if request.is_json:
+            return jsonify(error=msg), 400
+        flash(msg)
+        return redirect(url_for("accounts"))
+
+    valid_ids = []
+    for tx_id in raw_ids:
+        tx = plaid_store.get_transaction(user, str(tx_id))
+        if tx is not None and plaid.is_expense(tx):
+            valid_ids.append(tx["transaction_id"])
+
+    updated_count = plaid_store.set_transactions_budget_category(
+        user, valid_ids, matched["category"]
+    )
+    session.pop("budget_suggestions", None)
+
+    if request.is_json:
+        return jsonify(
+            ok=True,
+            budget_category=matched["category"],
+            updated_ids=valid_ids,
+            updated_count=updated_count,
+        )
+    if updated_count:
+        flash(f"Added {updated_count} similar expense{'s' if updated_count != 1 else ''} to {matched['category']}.")
+    else:
+        flash("No expenses were selected.")
+    return redirect(url_for("accounts"))
+
+
+@app.route("/transactions/budget/dismiss", methods=["POST"])
+def dismiss_budget_suggestions():
+    """Clear any pending similar-expense suggestions stored in the session."""
+    session.pop("budget_suggestions", None)
+    if request.is_json:
+        return jsonify(ok=True)
+    return redirect(url_for("accounts"))
 
 
 @app.route("/plaid/link_token", methods=["POST"])
@@ -1243,7 +1632,8 @@ def plaid_exchange_token():
     except plaid.PlaidError as exc:
         return plaid_error_response(exc, status=400)
     result = plaid.sync_user(plaid_client, plaid_store, plaid_cipher, user)
-    return jsonify({"ok": True, "errors": result["errors"]})
+    recurring = sync_recurring_bills_and_budget(user, ensure_bills_budget=True)
+    return jsonify({"ok": True, "errors": result["errors"], "recurring": recurring})
 
 
 @app.route("/plaid/accounts")

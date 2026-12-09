@@ -64,10 +64,24 @@
             <div class="sub-row">
                 <span class="tx-avatar sub-avatar" aria-hidden="true">{{ subscription.name[:1]|upper }}</span>
                 <div class="sub-info">
-                    <h3>{{ subscription.name }}</h3>
-                    <span class="bank-muted">Due {{ subscription.due_date|nice_date }}</span>
+                    <h3>
+                        {{ subscription.name }}
+                        {% if subscription.is_auto %}<span class="tx-manual">Auto-detected</span>{% endif %}
+                    </h3>
+                    <span class="bank-muted">
+                        Due {{ subscription.due_date|nice_date }}
+                        {% if subscription.frequency == "weekly" %}· Weekly{% elif subscription.frequency == "biweekly" %}· Bi-weekly{% endif %}
+                        {% if subscription.is_auto and not subscription.due_date_locked %}· Last paid date{% endif %}
+                    </span>
+                    <form method="POST" action="{{ url_for('update_bill_due_date', sub_id=subscription.id) }}" class="sub-due-form">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="date" name="due_date" value="{{ subscription.due_date }}" aria-label="Edit due date for {{ subscription.name }}" required>
+                        <button type="submit" class="tx-unassign-btn">Save Date</button>
+                    </form>
                 </div>
-                <strong class="sub-cost">{{ money(subscription.cost) }}/month</strong>
+                <strong class="sub-cost">
+                    {{ money(subscription.cost) }}/{% if subscription.frequency == "weekly" %}week{% elif subscription.frequency == "biweekly" %}2 wks{% else %}month{% endif %}
+                </strong>
                 <div class="sub-actions">
                     <form method="POST" action="{{ url_for('mark_bill_paid', sub_id=subscription.id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

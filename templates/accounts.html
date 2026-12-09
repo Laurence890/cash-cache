@@ -59,36 +59,196 @@
 
 <div class="dash-grid">
 <div class="dash-main">
+    <div id="similar-budget-banner" class="bank-item similar-budget-card" {% if not suggestions %}hidden{% endif %}>
+        <div class="bank-item-header">
+            <h2 id="similar-budget-title">
+                {% if suggestions %}Similar expenses found for "{{ suggestions.budget_category }}"{% endif %}
+            </h2>
+            <form method="POST" action="{{ url_for('dismiss_budget_suggestions') }}" id="similar-dismiss-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" id="similar-dismiss-btn" class="remove-budget-button tx-delete-btn">Dismiss</button>
+            </form>
+        </div>
+        <p class="bank-muted" id="similar-budget-subtitle">
+            {% if suggestions %}
+            These expenses appear to be from a similar source{% if suggestions.source_name %} as {{ suggestions.source_name }}{% endif %}. Choose any to add to {{ suggestions.budget_category }}:
+            {% endif %}
+        </p>
+        <form method="POST" action="{{ url_for('bulk_assign_transaction_budget') }}" id="similar-bulk-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="budget_category" id="similar-budget-input" value="{{ suggestions.budget_category if suggestions else '' }}">
+            <div id="similar-budget-list" class="similar-budget-list">
+                {% if suggestions %}
+                {% for item in suggestions.get("items", []) %}
+                <label class="similar-budget-row">
+                    <span>
+                        <input type="checkbox" name="transaction_ids" value="{{ item.transaction_id }}" checked>
+                        <strong>{{ item.name }}</strong>
+                        <span class="bank-muted">· {{ item.date_display }}</span>
+                    </span>
+                    <span class="num">{{ money(item.amount) }}</span>
+                </label>
+                {% endfor %}
+                {% endif %}
+            </div>
+            <button type="submit" id="similar-bulk-submit" class="bank-button" style="margin-top: 10px;">
+                {% if suggestions %}Add Selected to {{ suggestions.budget_category }}{% else %}Add Selected{% endif %}
+            </button>
+        </form>
+    </div>
+
     {% if bank.transactions %}
     <div class="bank-item">
         <div class="bank-item-header">
             <h2>Transactions</h2>
-            <span class="bank-muted">{{ [bank.transactions|length, 100]|min }} most recent</span>
+            <span class="bank-muted">
+                <span id="tx-budget-status" role="status"></span>
+                {% if filters_active %}
+                    Showing {{ [filtered_transactions|length, 100]|min }} of {{ bank.transactions|length }}
+                {% else %}
+                    {{ [filtered_transactions|length, 100]|min }} most recent
+                {% endif %}
+            </span>
         </div>
+
+        <form method="GET" action="{{ url_for('accounts') }}" class="tx-filter-bar" id="tx-filter-form" aria-label="Filter transactions">
+            <div class="tx-filter-group">
+                <span class="tx-filter-label">Type</span>
+                <div class="tx-filter-chips">
+                    {% for key, label in tx_type_filters %}
+                    <label class="tx-filter-chip">
+                        <input type="checkbox" name="type" value="{{ key }}" {% if key in selected_types %}checked{% endif %}>
+                        <span>{{ label }}</span>
+                    </label>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="tx-filter-group">
+                <span class="tx-filter-label">Budget</span>
+                <div class="tx-filter-chips">
+                    {% for b in budgets %}
+                    <label class="tx-filter-chip">
+                        <input type="checkbox" name="budget" value="{{ b.category }}" {% if b.category in selected_budgets %}checked{% endif %}>
+                        <span>{{ b.category }}</span>
+                    </label>
+                    {% endfor %}
+                    <label class="tx-filter-chip">
+                        <input type="checkbox" name="budget" value="{{ untagged_filter }}" {% if untagged_filter in selected_budgets %}checked{% endif %}>
+                        <span>Untagged</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="tx-filter-actions">
+                <button type="submit" class="bank-button tx-filter-apply">Apply Filters</button>
+                {% if filters_active %}
+                <a href="{{ url_for('accounts') }}" class="tx-filter-clear">Clear filters</a>
+                {% endif %}
+            </div>
+        </form>
+
+        {% if filtered_transactions %}
         <table class="bank-table tx-table">
-            <thead><tr><th>Description</th><th>Category</th><th>Date</th><th class="num">Amount</th></tr></thead>
+            <thead><tr><th>Description</th><th>Category</th><th>Date</th><th>Budget</th><th class="num">Amount</th></tr></thead>
             <tbody>
-            {% for t in bank.transactions[:100] %}
+            {% for t in filtered_transactions[:100] %}
             {% set amt = t.amount|float %}
             <tr>
-                <td><span class="tx-merchant"><span class="tx-avatar" aria-hidden="true">{{ (t.merchant_name or t.name or "?")[:1]|upper }}</span>{{ t.merchant_name or t.name }}{% if t.pending %} <span class="tx-pending">(pending)</span>{% endif %}</span></td>
+                <td>
+                    <span class="tx-merchant">
+                        <span class="tx-avatar" aria-hidden="true">{{ (t.merchant_name or t.name or "?")[:1]|upper }}</span>
+                        <span>{{ t.merchant_name or t.name }}{% if t.pending %} <span class="tx-pending">(pending)</span>{% endif %}{% if t.is_manual %} <span class="tx-manual">Cash / Manual</span>{% endif %}</span>
+                    </span>
+                </td>
                 <td class="tx-category">{{ t.category|category_label }}</td>
                 <td class="tx-date">{{ t.date|nice_date }}</td>
+                <td class="tx-budget">
+                    <div class="tx-budget-actions">
+                    {% if t.is_expense and budgets %}
+                    <form method="POST" action="{{ url_for('assign_transaction_budget', transaction_id=t.transaction_id) }}" class="tx-budget-form">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <select name="budget_category" aria-label="Budget for {{ t.merchant_name or t.name }}" class="tx-budget-select" data-tx-id="{{ t.transaction_id }}">
+                            <option value="">Auto (Plaid)</option>
+                            <option value="__none__" {% if t.budget_category == "__none__" %}selected{% endif %}>None (Exclude)</option>
+                            {% for b in budgets %}
+                            <option value="{{ b.category }}" {% if t.budget_category and t.budget_category|lower == b.category|lower %}selected{% endif %}>{{ b.category }}</option>
+                            {% endfor %}
+                        </select>
+                        <noscript><button type="submit" class="bank-button">Save</button></noscript>
+                    </form>
+                    <form method="POST" action="{{ url_for('assign_transaction_budget', transaction_id=t.transaction_id) }}" class="tx-unassign-form" {% if not t.matched_budgets %}hidden{% endif %}>
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="budget_category" value="__none__">
+                        <button type="submit" class="tx-unassign-btn" data-tx-id="{{ t.transaction_id }}" title="Remove from budget" aria-label="Remove {{ t.merchant_name or t.name }} from budget">Remove</button>
+                    </form>
+                    {% elif t.is_expense %}
+                    <a href="{{ url_for('budgeting') }}" class="bank-muted">Add budget</a>
+                    {% else %}
+                    <span class="bank-muted">—</span>
+                    {% endif %}
+                    {% if t.is_manual %}
+                    <form method="POST" action="{{ url_for('delete_manual_transaction', transaction_id=t.transaction_id) }}"
+                          onsubmit="return confirm('Delete this manual expense?');" class="tx-delete-form">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="remove-budget-button tx-delete-btn" title="Delete manual expense" aria-label="Delete {{ t.merchant_name or t.name }}">Delete</button>
+                    </form>
+                    {% endif %}
+                    </div>
+                </td>
                 <td class="num {% if amt < 0 %}bank-income{% endif %}">{% if amt < 0 %}+{{ money(-amt) }}{% else %}-{{ money(amt) }}{% endif %}</td>
             </tr>
             {% endfor %}
             </tbody>
         </table>
+        {% else %}
+        <p class="bank-empty">No transactions match the selected filters. <a href="{{ url_for('accounts') }}">Show all transactions</a></p>
+        {% endif %}
     </div>
-    {% elif bank.enabled %}
+    {% else %}
     <div class="bank-item">
         <h2>Transactions</h2>
-        <p class="bank-empty">No bank connected yet.</p>
+        <p class="bank-empty">No transactions yet.{% if bank.enabled %} Connect a bank or add a cash/manual expense.{% else %} Add a cash or manual expense to track your spending.{% endif %}</p>
     </div>
     {% endif %}
 </div>
 
 <aside class="dash-rail">
+    <div class="bank-item" id="add-expense">
+        <h2>Add Cash / Manual Expense</h2>
+        <p class="bank-muted">Log cash purchases or expenses when a bank isn't linked.</p>
+        <form method="POST" action="{{ url_for('add_manual_transaction') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="tx-name">Description / Merchant</label>
+            <input type="text" id="tx-name" name="name" maxlength="100" placeholder="e.g. Farmers Market" required>
+
+            <label for="tx-amount">Amount ($)</label>
+            <input type="number" id="tx-amount" name="amount" min="0.01" step="0.01" placeholder="e.g. 18.50" required>
+
+            <label for="tx-date">Date</label>
+            <input type="date" id="tx-date" name="date" value="{{ today }}" required>
+
+            <label for="tx-category">Category</label>
+            <select id="tx-category" name="category">
+                {% for key, label in expense_categories %}
+                <option value="{{ key }}">{{ label }}</option>
+                {% endfor %}
+            </select>
+
+            {% if budgets %}
+            <label for="tx-budget">Assign to Budget (optional)</label>
+            <select id="tx-budget" name="budget_category">
+                <option value="">Auto (match by category)</option>
+                {% for b in budgets %}
+                <option value="{{ b.category }}">{{ b.category }}</option>
+                {% endfor %}
+            </select>
+            {% endif %}
+
+            <button type="submit" class="bank-button" style="margin-top: 14px; width: 100%;">Add Expense</button>
+        </form>
+    </div>
+
     {% for item in bank["items"] %}
     <div class="bank-item">
         <div class="bank-item-header">
@@ -124,6 +284,195 @@
     {% endfor %}
 </aside>
 </div>
+
+{% if bank.transactions %}
+<script>
+(function () {
+    const txStatus = document.getElementById("tx-budget-status");
+    const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+    const banner = document.getElementById("similar-budget-banner");
+    const bannerTitle = document.getElementById("similar-budget-title");
+    const bannerSub = document.getElementById("similar-budget-subtitle");
+    const bannerList = document.getElementById("similar-budget-list");
+    const bulkForm = document.getElementById("similar-bulk-form");
+    const bulkInput = document.getElementById("similar-budget-input");
+    const bulkSubmit = document.getElementById("similar-bulk-submit");
+    const dismissForm = document.getElementById("similar-dismiss-form");
+
+    function formatMoney(amount) {
+        return "$" + Number(amount || 0).toFixed(2);
+    }
+
+    function renderSuggestions(budgetCategory, sourceName, suggestions) {
+        if (!banner || !suggestions || !suggestions.length) {
+            if (banner) banner.hidden = true;
+            return;
+        }
+        bannerTitle.textContent = `Similar expenses found for "${budgetCategory}"`;
+        bannerSub.textContent = sourceName
+            ? `These expenses appear to be from a similar source as ${sourceName}. Choose any to add to ${budgetCategory}:`
+            : `Choose any similar expenses to add to ${budgetCategory}:`;
+        bulkInput.value = budgetCategory;
+        bulkSubmit.textContent = `Add Selected to ${budgetCategory}`;
+        bannerList.innerHTML = "";
+        suggestions.forEach(item => {
+            const label = document.createElement("label");
+            label.className = "similar-budget-row";
+
+            const left = document.createElement("span");
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.name = "transaction_ids";
+            cb.value = item.transaction_id;
+            cb.checked = true;
+
+            const strong = document.createElement("strong");
+            strong.textContent = item.name;
+
+            const meta = document.createElement("span");
+            meta.className = "bank-muted";
+            meta.textContent = ` · ${item.date_display}`;
+
+            left.append(cb, " ", strong, meta);
+
+            const amt = document.createElement("span");
+            amt.className = "num";
+            amt.textContent = formatMoney(item.amount);
+
+            label.append(left, amt);
+            bannerList.appendChild(label);
+        });
+        banner.hidden = false;
+    }
+
+    if (dismissForm) {
+        dismissForm.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            if (banner) banner.hidden = true;
+            await fetch(dismissForm.action, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+                body: JSON.stringify({})
+            }).catch(() => {});
+        });
+    }
+
+    if (bulkForm) {
+        bulkForm.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const checkedIds = Array.from(
+                bannerList.querySelectorAll('input[name="transaction_ids"]:checked')
+            ).map(el => el.value);
+            if (!checkedIds.length) {
+                if (txStatus) txStatus.textContent = "Select at least one expense.";
+                return;
+            }
+            bulkSubmit.disabled = true;
+            try {
+                const response = await fetch(bulkForm.action, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+                    body: JSON.stringify({
+                        budget_category: bulkInput.value,
+                        transaction_ids: checkedIds
+                    })
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || "Could not update expenses.");
+                (data.updated_ids || []).forEach(txId => {
+                    const sel = document.querySelector(`.tx-budget-select[data-tx-id="${CSS.escape(txId)}"]`);
+                    if (sel) sel.value = data.budget_category;
+                    const unassignForm = document.querySelector(`.tx-unassign-btn[data-tx-id="${CSS.escape(txId)}"]`)?.form;
+                    if (unassignForm) unassignForm.hidden = false;
+                });
+                if (banner) banner.hidden = true;
+                if (txStatus) {
+                    const n = data.updated_count || 0;
+                    txStatus.textContent = `Added ${n} similar expense${n === 1 ? "" : "s"} to ${data.budget_category}`;
+                }
+            } catch (err) {
+                if (txStatus) txStatus.textContent = err.message;
+            } finally {
+                bulkSubmit.disabled = false;
+            }
+        });
+    }
+
+    function syncRowRemoveButton(txId, visible) {
+        const btn = document.querySelector(`.tx-unassign-btn[data-tx-id="${CSS.escape(txId)}"]`);
+        if (btn && btn.form) btn.form.hidden = !visible;
+    }
+
+    document.querySelectorAll(".tx-unassign-form").forEach(form => {
+        form.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const btn = form.querySelector(".tx-unassign-btn");
+            const txId = btn?.dataset.txId || "";
+            const select = txId ? document.querySelector(`.tx-budget-select[data-tx-id="${CSS.escape(txId)}"]`) : null;
+            if (btn) btn.disabled = true;
+            if (txStatus) txStatus.textContent = "Removing…";
+            try {
+                const response = await fetch(form.action, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-CSRF-Token": csrfToken
+                    },
+                    body: JSON.stringify({ budget_category: "__none__" })
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || "Could not remove from budget.");
+                if (select) select.value = "__none__";
+                form.hidden = true;
+                if (banner) banner.hidden = true;
+                if (txStatus) txStatus.textContent = "Removed from budgets";
+            } catch (err) {
+                if (txStatus) txStatus.textContent = err.message;
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        });
+    });
+
+    document.querySelectorAll(".tx-budget-select").forEach(select => {
+        let lastSaved = select.value;
+        select.addEventListener("change", async () => {
+            const form = select.form;
+            const txId = select.dataset.txId || "";
+            select.disabled = true;
+            if (txStatus) txStatus.textContent = "Saving…";
+            try {
+                const response = await fetch(form.action, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-CSRF-Token": csrfToken
+                    },
+                    body: JSON.stringify({ budget_category: select.value })
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || "Could not update budget.");
+                lastSaved = select.value;
+                if (data.excluded) {
+                    if (txStatus) txStatus.textContent = "Removed from budgets";
+                    if (txId) syncRowRemoveButton(txId, false);
+                    if (banner) banner.hidden = true;
+                } else {
+                    if (txStatus) txStatus.textContent = data.budget_category ? `Saved (${data.budget_category})` : "Reset to Auto";
+                    if (txId) syncRowRemoveButton(txId, Boolean(data.in_budget));
+                    renderSuggestions(data.budget_category, data.source_name, data.suggestions);
+                }
+            } catch (err) {
+                select.value = lastSaved;
+                if (txStatus) txStatus.textContent = err.message;
+            } finally {
+                select.disabled = false;
+            }
+        });
+    });
+})();
+</script>
+{% endif %}
 
 {% if bank.enabled %}
 <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
