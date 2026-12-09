@@ -529,48 +529,162 @@ def parse_date(text):
 BILL_FREQUENCY_MULTIPLIER = {"weekly": 4, "biweekly": 2, "monthly": 1}
 
 
+def sync_bills_budget_to_subscriptions(user, detected_by_key=None):
+    """Ensure every expense source in the user's 'Bills' budget appears on Recurring Bills."""
+    budgets = storage.list_postgres_budgets(postgres_db, user)
+    bills_budget = next((b for b in budgets if b["category"].lower() == "bills"), None)
+    if bills_budget is None:
+        return 0
+
+    detected_by_key = detected_by_key or {}
+    transactions = plaid_store.get_transactions(user, limit=None)
+    grouped = defaultdict(list)
+    for t in transactions:
+        if not plaid.is_budgetable_transaction(t):
+            continue
+        if not plaid.transaction_matches_budget(t, bills_budget["category"]):
+            continue
+        source_key = plaid._normalize_source(t.get("merchant_name") or t.get("name")) or t["transaction_id"]
+        grouped[source_key].append(t)
+
+    synced = 0
+    for source_key, group in grouped.items():
+        group.sort(key=lambda tx: (str(tx["date"])[:10], str(tx["transaction_id"])))
+        latest = group[-1]
+        det = detected_by_key.get(source_key)
+        display_name = (det["name"] if det else str(latest.get("merchant_name") or latest.get("name") or source_key))[:100]
+        frequency = det["frequency"] if det else "monthly"
+        bill_cat = det["category"] if det else plaid._infer_bill_category(display_name, latest.get("category"))
+        if storage.upsert_auto_recurring_bill(
+            postgres_db,
+            user,
+            source_key=source_key,
+            name=display_name,
+            cost=round(float(latest["amount"]), 2),
+            due_date=str(latest["date"])[:10],
+            category=bill_cat,
+            frequency=frequency,
+        ):
+            synced += 1
+    return synced
+
+
+def auto_mark_bills_paid_from_transactions(user, now):
+    """Automatically mark bills paid when a matching transaction appears in their current cycle.
+    Never overrides rows where the user manually clicked Unmark Paid (unmarked=TRUE).
+    """
+    subscriptions = storage.list_postgres_subscriptions(postgres_db, user)
+    if not subscriptions:
+        return 0
+    transactions = plaid_store.get_transactions(user, limit=None)
+    if not transactions:
+        return 0
+    payments = storage.list_postgres_bill_payments(postgres_db, user)
+
+    known_cycle_keys = {(p["subscription_id"], p["due_date"]) for p in payments}
+    active_paid_months = {
+        (p["subscription_id"], p["due_date"][:7])
+        for p in payments
+        if not p["unmarked"]
+    }
+
+    marked = 0
+    for sub in subscriptions:
+        due_str = sub["due_date"]
+        if (sub["id"], due_str) in known_cycle_keys:
+            continue
+        if (sub["id"], due_str[:7]) in active_paid_months:
+            continue
+
+        due_d = date.fromisoformat(due_str[:10])
+        freq = sub.get("frequency") or "monthly"
+        sub_key = (sub.get("source_key") or plaid._normalize_source(sub["name"])).lower()
+        sub_ref = {"merchant_name": sub["name"], "name": sub["name"]}
+
+        matching_tx = None
+        for t in transactions:
+            if t.get("pending") or float(t["amount"]) <= 0:
+                continue
+            try:
+                tx_d = date.fromisoformat(str(t["date"])[:10])
+            except ValueError:
+                continue
+
+            if freq == "weekly":
+                in_window = abs((tx_d - due_d).days) <= 3
+            elif freq == "biweekly":
+                in_window = abs((tx_d - due_d).days) <= 6
+            else:
+                in_window = (tx_d.year, tx_d.month) == (due_d.year, due_d.month) or abs((tx_d - due_d).days) <= 10
+
+            if not in_window:
+                continue
+
+            tx_key = plaid._normalize_source(t.get("merchant_name") or t.get("name"))
+            if (sub_key and tx_key and sub_key == tx_key) or plaid.is_similar_source(sub_ref, t):
+                if matching_tx is None or str(t["date"]) > str(matching_tx["date"]):
+                    matching_tx = t
+
+        if matching_tx is not None:
+            if storage.auto_mark_postgres_bill_paid(
+                postgres_db,
+                user,
+                sub["id"],
+                due_str,
+                str(matching_tx["date"])[:10],
+                transaction_id=matching_tx["transaction_id"],
+            ):
+                marked += 1
+    return marked
+
+
 def sync_recurring_bills_and_budget(user, ensure_bills_budget=True):
-    """Detect recurring expenses, record/update bills, create 'Bills' budget if needed,
-    and tag unassigned suspected recurring transactions to 'Bills'.
-    Never overrides user-entered due dates or user-selected transaction budgets.
+    """Detect recurring bill-category expenses (Rent & Utilities, Loan Payments),
+    record/update bills, create 'Bills' budget if needed, tag unassigned recurring
+    transactions to 'Bills', sync any other 'Bills' budget expenses, and auto-mark
+    matching bills as paid. Never overrides user-entered due dates, user-selected
+    transaction budgets, or manually unmarked payments.
     """
     transactions = plaid_store.get_transactions(user, limit=None)
     detected = plaid.detect_recurring_expenses(transactions)
-    if not detected:
-        return {"detected_count": 0, "tagged_count": 0, "bills_budget_created": False}
+    detected_by_key = {item["source_key"]: item for item in detected}
 
-    for item in detected:
-        storage.upsert_auto_recurring_bill(
-            postgres_db,
-            user,
-            source_key=item["source_key"],
-            name=item["name"],
-            cost=item["cost"],
-            due_date=item["due_date"],
-            category=item["category"],
-            frequency=item["frequency"],
-        )
-
-    budgets = storage.list_postgres_budgets(postgres_db, user)
-    bills_budget = next((b for b in budgets if b["category"].lower() == "bills"), None)
     bills_budget_created = False
-    bills_name = None
-
-    if bills_budget is None and ensure_bills_budget:
-        monthly_total = round(
-            sum(item["cost"] * BILL_FREQUENCY_MULTIPLIER.get(item["frequency"], 1) for item in detected),
-            2,
-        )
-        storage.add_postgres_budget(postgres_db, user, "Bills", max(monthly_total, 1.0))
-        bills_name = "Bills"
-        bills_budget_created = True
-    elif bills_budget is not None:
-        bills_name = bills_budget["category"]
-
     tagged_count = 0
-    if bills_name:
-        tx_ids = [tx_id for item in detected for tx_id in item["transaction_ids"]]
-        tagged_count = plaid_store.assign_untagged_transactions_budget(user, tx_ids, bills_name)
+    if detected:
+        for item in detected:
+            storage.upsert_auto_recurring_bill(
+                postgres_db,
+                user,
+                source_key=item["source_key"],
+                name=item["name"],
+                cost=item["cost"],
+                due_date=item["due_date"],
+                category=item["category"],
+                frequency=item["frequency"],
+            )
+
+        budgets = storage.list_postgres_budgets(postgres_db, user)
+        bills_budget = next((b for b in budgets if b["category"].lower() == "bills"), None)
+        bills_name = None
+
+        if bills_budget is None and ensure_bills_budget:
+            monthly_total = round(
+                sum(item["cost"] * BILL_FREQUENCY_MULTIPLIER.get(item["frequency"], 1) for item in detected),
+                2,
+            )
+            storage.add_postgres_budget(postgres_db, user, "Bills", max(monthly_total, 1.0))
+            bills_name = "Bills"
+            bills_budget_created = True
+        elif bills_budget is not None:
+            bills_name = bills_budget["category"]
+
+        if bills_name:
+            tx_ids = [tx_id for item in detected for tx_id in item["transaction_ids"]]
+            tagged_count = plaid_store.assign_untagged_transactions_budget(user, tx_ids, bills_name)
+
+    sync_bills_budget_to_subscriptions(user, detected_by_key=detected_by_key)
+    auto_mark_bills_paid_from_transactions(user, today())
 
     return {
         "detected_count": len(detected),
@@ -631,9 +745,26 @@ def subscriptions():
         else:
             error = "Choose a bill type."
 
+    sync_bills_budget_to_subscriptions(user)
+    auto_mark_bills_paid_from_transactions(user, today())
+
     rows = storage.list_postgres_subscriptions(
         postgres_db, user
     )
+    payments = storage.list_postgres_bill_payments(postgres_db, user)
+    this_month = today().strftime("%Y-%m")
+    for row in rows:
+        sub_payments = [p for p in payments if p["subscription_id"] == row["id"] and not p["unmarked"]]
+        active_pay = next((p for p in sub_payments if p["due_date"] == row["due_date"]), None)
+        if active_pay is None:
+            active_pay = next(
+                (p for p in sub_payments if p["due_date"].startswith(this_month) or p["paid_on"].startswith(this_month)),
+                None,
+            )
+        row["is_paid"] = active_pay is not None
+        row["paid_on"] = active_pay["paid_on"] if active_pay else None
+        row["paid_due_date"] = active_pay["due_date"] if active_pay else None
+        row["paid_auto"] = active_pay["is_auto"] if active_pay else False
 
     total_cost = sum(
         item["cost"] * BILL_FREQUENCY_MULTIPLIER.get(item.get("frequency"), 1)
@@ -693,10 +824,46 @@ def remove_subscription(subscription_id):
     )
 
     if removed:
+        target_key = (removed.get("source_key") or plaid._normalize_source(removed.get("name"))).lower()
+        target_ref = {"merchant_name": removed.get("name"), "name": removed.get("name")}
+        clear_ids = []
+        exclude_ids = []
+        for t in plaid_store.get_transactions(user, limit=None):
+            tx_key = plaid._normalize_source(t.get("merchant_name") or t.get("name"))
+            in_source = (target_key and tx_key and target_key == tx_key) or plaid.is_similar_source(target_ref, t)
+            if not in_source:
+                continue
+            cur_budget = (t.get("budget_category") or "").strip()
+            is_bills_tagged = cur_budget.lower() == "bills"
+            is_bills_auto = (not cur_budget) and plaid.category_matches("Bills", t.get("category"))
+            if is_bills_tagged or is_bills_auto:
+                if plaid.category_matches("Bills", t.get("category")):
+                    exclude_ids.append(t["transaction_id"])
+                else:
+                    clear_ids.append(t["transaction_id"])
+        if clear_ids:
+            plaid_store.set_transactions_budget_category(user, clear_ids, None)
+        if exclude_ids:
+            plaid_store.set_transactions_budget_category(user, exclude_ids, plaid.EXCLUDED_BUDGET_VALUE)
         flash("Subscription successfully removed.")
     else:
         flash("Subscription not found.")
 
+    return redirect(url_for("subscriptions"))
+
+
+@app.route("/subscriptions/<int:sub_id>/unpaid", methods=["POST"])
+def unmark_bill_paid(sub_id):
+    """Manually unmark a bill as paid (e.g., if auto-detected or marked in error)."""
+    user = current_user_key()
+    expected_due = parse_date(request.form.get("due_date", ""))
+    if expected_due is None:
+        flash("Invalid billing date.")
+        return redirect(url_for("subscriptions"))
+    if not storage.unmark_postgres_bill_paid(postgres_db, user, sub_id, expected_due.isoformat()):
+        flash("Payment record not found.")
+    else:
+        flash("Bill unmarked as paid.")
     return redirect(url_for("subscriptions"))
 
 
@@ -796,6 +963,29 @@ def budgeting():
     )
 
 
+@app.route("/budgeting/edit/<int:budget_id>", methods=["POST"])
+def edit_budget(budget_id):
+    """Update a budget's name and spending limit."""
+    user = current_user_key()
+    category = request.form.get("category", "").strip()[:60]
+    limit = parse_amount(request.form.get("limit", ""))
+
+    if not category or limit is None:
+        flash("Please enter a category name and a limit above $0.")
+        return redirect(url_for("budgeting"))
+
+    result = storage.update_postgres_budget(
+        postgres_db, user, budget_id, category, round(limit, 2)
+    )
+    if result == "not_found":
+        return "Budget not found.", 404
+    if result == "duplicate":
+        flash(f"You already have a budget called {category}.")
+    else:
+        flash(f"Updated budget {category} (${limit:.2f}).")
+    return redirect(url_for("budgeting"))
+
+
 @app.route("/budgeting/remove/<int:budget_index>", methods=["POST"])
 def remove_budget(budget_index):
     storage.remove_postgres_budget_at(postgres_db, current_user_key(), budget_index)
@@ -869,7 +1059,7 @@ def bills_for_month(user, first, now):
             """
             SELECT subscription_id, due_date
             FROM public.bill_payments
-            WHERE user_key = %s
+            WHERE user_key = %s AND COALESCE(unmarked, FALSE) = FALSE
             """,
             (user,)
         )
@@ -921,6 +1111,7 @@ def bills_for_month(user, first, now):
 def reminders():
     user = current_user_key()
     now = today()
+    auto_mark_bills_paid_from_transactions(user, now)
     first = parse_month(request.args.get("month"), now.replace(day=1))
     bills = bills_for_month(user, first, now)
     days_in_month = calendar.monthrange(first.year, first.month)[1]
@@ -1311,7 +1502,7 @@ def accounts():
     bank = load_bank_data(sync=True)
     budgets = storage.list_postgres_budgets(postgres_db, user)
     for t in bank["transactions"]:
-        t["is_expense"] = plaid.is_expense(t)
+        t["is_expense"] = plaid.is_budgetable_transaction(t)
         t["matched_budgets"] = plaid.matching_budgets(t, budgets)
 
     valid_budget_map = {b["category"].lower(): b["category"] for b in budgets}
@@ -1424,6 +1615,9 @@ def add_manual_transaction():
         category=raw_category,
         budget_category=assigned_budget,
     )
+    if assigned_budget and assigned_budget.lower() == "bills":
+        storage.undismiss_recurring_bill(postgres_db, user, plaid._normalize_source(name[:100]))
+        sync_bills_budget_to_subscriptions(user)
     suggestions = []
     if assigned_budget:
         created_tx = plaid_store.get_transaction(user, tx_id)
@@ -1473,7 +1667,7 @@ def assign_transaction_budget(transaction_id):
     budget_category = str(raw_category or "").strip()
 
     if budget_category == plaid.EXCLUDED_BUDGET_VALUE:
-        if not plaid.is_expense(tx):
+        if not plaid.is_budgetable_transaction(tx):
             msg = "Only posted expense transactions can be updated."
             if request.is_json:
                 return jsonify(error=msg), 400
@@ -1481,7 +1675,7 @@ def assign_transaction_budget(transaction_id):
             return redirect(url_for("accounts"))
         assigned = plaid.EXCLUDED_BUDGET_VALUE
     elif budget_category:
-        if not plaid.is_expense(tx):
+        if not plaid.is_budgetable_transaction(tx):
             msg = "Only posted expense transactions can be assigned to a budget."
             if request.is_json:
                 return jsonify(error=msg), 400
@@ -1505,6 +1699,11 @@ def assign_transaction_budget(transaction_id):
         assigned = None
 
     plaid_store.set_transaction_budget_category(user, transaction_id, assigned)
+    if assigned and assigned.lower() == "bills":
+        storage.undismiss_recurring_bill(
+            postgres_db, user, plaid._normalize_source(tx.get("merchant_name") or tx.get("name"))
+        )
+        sync_bills_budget_to_subscriptions(user)
     should_suggest = bool(assigned and assigned != plaid.EXCLUDED_BUDGET_VALUE)
     suggestions = _suggestion_items(user, tx, assigned) if should_suggest else []
     source_name = tx.get("merchant_name") or tx.get("name") or ""
@@ -1566,12 +1765,20 @@ def bulk_assign_transaction_budget():
     valid_ids = []
     for tx_id in raw_ids:
         tx = plaid_store.get_transaction(user, str(tx_id))
-        if tx is not None and plaid.is_expense(tx):
+        if tx is not None and plaid.is_budgetable_transaction(tx):
             valid_ids.append(tx["transaction_id"])
 
     updated_count = plaid_store.set_transactions_budget_category(
         user, valid_ids, matched["category"]
     )
+    if matched["category"].lower() == "bills":
+        for tx_id in valid_ids:
+            tx = plaid_store.get_transaction(user, tx_id)
+            if tx:
+                storage.undismiss_recurring_bill(
+                    postgres_db, user, plaid._normalize_source(tx.get("merchant_name") or tx.get("name"))
+                )
+        sync_bills_budget_to_subscriptions(user)
     session.pop("budget_suggestions", None)
 
     if request.is_json:

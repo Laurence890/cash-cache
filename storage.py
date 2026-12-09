@@ -90,6 +90,10 @@ ALTER TABLE public.subscriptions ADD COLUMN IF NOT EXISTS is_auto BOOLEAN NOT NU
 ALTER TABLE public.subscriptions ADD COLUMN IF NOT EXISTS due_date_locked BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE public.subscriptions ADD COLUMN IF NOT EXISTS frequency TEXT NOT NULL DEFAULT 'monthly';
 
+ALTER TABLE public.bill_payments ADD COLUMN IF NOT EXISTS is_auto BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.bill_payments ADD COLUMN IF NOT EXISTS unmarked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.bill_payments ADD COLUMN IF NOT EXISTS transaction_id TEXT;
+
 CREATE TABLE IF NOT EXISTS public.dismissed_recurring_bills (
     user_key    TEXT NOT NULL,
     source_key  TEXT NOT NULL,
@@ -258,13 +262,17 @@ def remove_postgres_subscription(db, user, subscription_id):
     with db.connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT source_key, is_auto FROM public.subscriptions "
+                "SELECT name, source_key, is_auto FROM public.subscriptions "
                 "WHERE id = %s AND user_key = %s",
                 (subscription_id, user),
             )
             existing = cur.fetchone()
             if existing is None:
-                return False
+                return None
+            cur.execute(
+                "DELETE FROM public.bill_payments WHERE subscription_id = %s AND user_key = %s",
+                (subscription_id, user),
+            )
             cur.execute(
                 "DELETE FROM public.subscriptions WHERE id = %s AND user_key = %s",
                 (subscription_id, user),
@@ -275,7 +283,7 @@ def remove_postgres_subscription(db, user, subscription_id):
                     "VALUES (%s, %s) ON CONFLICT DO NOTHING",
                     (user, existing["source_key"].lower()),
                 )
-            return cur.rowcount > 0
+            return existing
 
 
 def update_postgres_subscription_due_date(db, user, subscription_id, due_date):
@@ -400,21 +408,34 @@ def record_postgres_bill_payment(
 
             on_time = paid_on <= due
 
-            # Record the bill payment.
+            # Record the bill payment (or reactivate if previously unmarked).
+            cur.execute(
+                """
+                SELECT unmarked
+                FROM public.bill_payments
+                WHERE subscription_id = %s AND due_date = %s AND user_key = %s
+                """,
+                (sub_id, due, user),
+            )
+            existing_payment = cur.fetchone()
+
+            if existing_payment is not None and not existing_payment.get("unmarked"):
+                return "already_processed"
+
             cur.execute(
                 """
                 INSERT INTO public.bill_payments
                     (subscription_id, user_key, due_date,
-                     paid_on, on_time)
-                VALUES (%s, %s, %s, %s, %s)
+                     paid_on, on_time, is_auto, unmarked)
+                VALUES (%s, %s, %s, %s, %s, FALSE, FALSE)
                 ON CONFLICT (subscription_id, due_date)
-                DO NOTHING
+                DO UPDATE SET paid_on = EXCLUDED.paid_on,
+                              on_time = EXCLUDED.on_time,
+                              is_auto = FALSE,
+                              unmarked = FALSE
                 """,
                 (sub_id, user, due, paid_on, on_time)
             )
-
-            if cur.rowcount == 0:
-                return "already_processed"
 
             # Advance the billing date and lock it so older transactions don't pull it back.
             freq = sub.get("frequency") or "monthly"
@@ -452,6 +473,102 @@ def record_postgres_bill_payment(
                 return "on_time"
 
             return "late"
+
+
+def list_postgres_bill_payments(db, user):
+    """Return all bill_payments rows for user normalized for Python."""
+    rows = db.query(
+        """
+        SELECT subscription_id, due_date, paid_on, on_time,
+               COALESCE(is_auto, FALSE) AS is_auto,
+               COALESCE(unmarked, FALSE) AS unmarked,
+               transaction_id
+        FROM public.bill_payments
+        WHERE user_key = %s
+        ORDER BY due_date DESC
+        """,
+        (user,),
+    )
+    for row in rows:
+        row["due_date"] = str(row["due_date"])
+        row["paid_on"] = str(row["paid_on"])
+        row["on_time"] = bool(row["on_time"])
+        row["is_auto"] = bool(row["is_auto"])
+        row["unmarked"] = bool(row["unmarked"])
+    return rows
+
+
+def auto_mark_postgres_bill_paid(db, user, sub_id, due_date_str, paid_on_str, transaction_id=None):
+    """Automatically mark a bill paid from a matching transaction unless already paid or unmarked."""
+    due_d = date.fromisoformat(str(due_date_str)[:10])
+    paid_d = date.fromisoformat(str(paid_on_str)[:10])
+    on_time = paid_d <= due_d
+    _, count = db.execute(
+        """
+        INSERT INTO public.bill_payments
+            (subscription_id, user_key, due_date, paid_on, on_time, is_auto, unmarked, transaction_id)
+        VALUES (%s, %s, %s, %s, %s, TRUE, FALSE, %s)
+        ON CONFLICT (subscription_id, due_date) DO NOTHING
+        """,
+        (sub_id, user, due_d, paid_d, on_time, transaction_id),
+    )
+    return count > 0
+
+
+def unmark_postgres_bill_paid(db, user, sub_id, expected_due_str):
+    """Manually unmark a bill payment so it shows unpaid and isn't auto-marked again for that cycle."""
+    due_d = date.fromisoformat(str(expected_due_str)[:10])
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, due_date, is_auto FROM public.subscriptions WHERE id = %s AND user_key = %s",
+                (sub_id, user),
+            )
+            sub = cur.fetchone()
+            if sub is None:
+                return False
+
+            cur.execute(
+                """
+                SELECT is_auto, unmarked
+                FROM public.bill_payments
+                WHERE subscription_id = %s AND due_date = %s AND user_key = %s
+                """,
+                (sub_id, due_d, user),
+            )
+            pay = cur.fetchone()
+            if pay is None or pay.get("unmarked"):
+                return False
+
+            cur.execute(
+                """
+                UPDATE public.bill_payments
+                SET unmarked = TRUE
+                WHERE subscription_id = %s AND due_date = %s AND user_key = %s
+                """,
+                (sub_id, due_d, user),
+            )
+
+            # If a manual Mark Paid had advanced sub.due_date past expected_due, restore expected_due.
+            cur_due = sub["due_date"]
+            cur_due_d = cur_due if isinstance(cur_due, date) else date.fromisoformat(str(cur_due)[:10])
+            if not pay.get("is_auto") and cur_due_d > due_d:
+                cur.execute(
+                    "UPDATE public.subscriptions SET due_date = %s WHERE id = %s AND user_key = %s",
+                    (due_d, sub_id, user),
+                )
+            return True
+
+
+def undismiss_recurring_bill(db, user, source_key):
+    """Allow a previously removed source_key to reappear when manually re-added to Bills."""
+    if not source_key:
+        return
+    db.execute(
+        "DELETE FROM public.dismissed_recurring_bills "
+        "WHERE user_key = %s AND LOWER(source_key) = LOWER(%s)",
+        (user, source_key),
+    )
 
 
 # ======================================================================
@@ -572,6 +689,45 @@ def remove_postgres_budget_at(db, user, index):
 
 def remove_budget_at(db, user, index):
     return remove_postgres_budget_at(db, user, index)
+
+
+def update_postgres_budget(db, user, budget_id, new_category, new_limit):
+    """Update a budget's name and limit, keeping any manual transaction tags in sync.
+    Returns 'ok', 'duplicate', or 'not_found'.
+    """
+    existing = db.one(
+        "SELECT id, category FROM public.budgets WHERE id = %s AND user_key = %s",
+        (budget_id, user),
+    )
+    if existing is None:
+        return "not_found"
+
+    conflict = db.one(
+        "SELECT 1 AS x FROM public.budgets "
+        "WHERE user_key = %s AND LOWER(category) = LOWER(%s) AND id <> %s",
+        (user, new_category, budget_id),
+    )
+    if conflict is not None:
+        return "duplicate"
+
+    old_category = existing["category"]
+    try:
+        with db.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.budgets SET category = %s, amount_limit = %s "
+                    "WHERE id = %s AND user_key = %s",
+                    (new_category, new_limit, budget_id, user),
+                )
+                if old_category != new_category:
+                    cur.execute(
+                        "UPDATE public.plaid_transactions SET budget_category = %s "
+                        "WHERE user_key = %s AND LOWER(budget_category) = LOWER(%s)",
+                        (new_category, user, old_category),
+                    )
+    except psycopg.errors.UniqueViolation:
+        return "duplicate"
+    return "ok"
 
 
 # ======================================================================

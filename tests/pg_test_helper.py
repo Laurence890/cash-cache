@@ -193,6 +193,9 @@ CREATE TABLE public.bill_payments (
     due_date         TEXT NOT NULL,
     paid_on          TEXT NOT NULL,
     on_time          INTEGER NOT NULL,
+    is_auto          INTEGER NOT NULL DEFAULT 0,
+    unmarked         INTEGER NOT NULL DEFAULT 0,
+    transaction_id   TEXT,
     PRIMARY KEY (subscription_id, due_date)
 );
 

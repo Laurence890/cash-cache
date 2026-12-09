@@ -621,16 +621,15 @@ class TestTransactionBudgetAssignment(unittest.TestCase):
     def test_plaid_link_detects_recurring_expenses_creates_bills_budget_and_respects_overrides(self):
         csrf = self._login(self.user_a)
 
-        # User already manually assigned one Netflix transaction to Coffee (must NOT be overridden)
-        # and manually created a bill "Spotify" with custom due date "2026-12-28" (must NOT be overridden).
+        # User manually created a bill "City Electric" with custom due date "2026-12-28" (must NOT be overridden)
         storage.add_postgres_subscription(
             self.test_db,
             self.user_a,
-            "Spotify",
-            11.99,
+            "City Electric",
+            85.00,
             "2026-12-28",
-            category="subscription",
-            source_key="spotify",
+            category="utilities",
+            source_key="city electric",
             is_auto=False,
             due_date_locked=True,
         )
@@ -642,87 +641,87 @@ class TestTransactionBudgetAssignment(unittest.TestCase):
         ]
         mock_client.sync_transactions.return_value = {
             "added": [
-                # Monthly recurring Netflix (11/15 and 12/15) -> latest paid date 2026-12-15
+                # Monthly Rent & Utilities (11/15 and 12/15) -> detected, latest paid date 2026-12-15
                 {
-                    "transaction_id": "tx-nflx-1",
+                    "transaction_id": "tx-rent-1",
                     "account_id": "acct-link-1",
-                    "amount": 15.49,
+                    "amount": 1500.00,
                     "date": "2026-11-15",
-                    "name": "Netflix",
-                    "merchant_name": "Netflix",
-                    "personal_finance_category": {"primary": "ENTERTAINMENT"},
+                    "name": "Oakwood Apartments",
+                    "merchant_name": "Oakwood Apartments",
+                    "personal_finance_category": {"primary": "RENT_AND_UTILITIES"},
                     "pending": False,
                 },
                 {
-                    "transaction_id": "tx-nflx-2",
+                    "transaction_id": "tx-rent-2",
                     "account_id": "acct-link-1",
-                    "amount": 15.49,
+                    "amount": 1500.00,
                     "date": "2026-12-15",
-                    "name": "Netflix",
-                    "merchant_name": "Netflix",
-                    "personal_finance_category": {"primary": "ENTERTAINMENT"},
+                    "name": "Oakwood Apartments",
+                    "merchant_name": "Oakwood Apartments",
+                    "personal_finance_category": {"primary": "RENT_AND_UTILITIES"},
                     "pending": False,
                 },
-                # Same-month biweekly Gym ($25 on 12/01 and 12/15) -> latest paid date 2026-12-15
+                # Biweekly Loan Payments ($250 on 12/01 and 12/15) -> detected, latest paid date 2026-12-15
                 {
-                    "transaction_id": "tx-gym-1",
+                    "transaction_id": "tx-loan-1",
                     "account_id": "acct-link-1",
-                    "amount": 25.00,
+                    "amount": 250.00,
                     "date": "2026-12-01",
-                    "name": "Planet Fitness",
-                    "merchant_name": "Planet Fitness",
-                    "personal_finance_category": {"primary": "PERSONAL_CARE"},
+                    "name": "SoFi Auto Loan",
+                    "merchant_name": "SoFi Auto Loan",
+                    "personal_finance_category": {"primary": "LOAN_PAYMENTS"},
                     "pending": False,
                 },
                 {
-                    "transaction_id": "tx-gym-2",
+                    "transaction_id": "tx-loan-2",
                     "account_id": "acct-link-1",
-                    "amount": 25.00,
+                    "amount": 250.00,
                     "date": "2026-12-15",
-                    "name": "Planet Fitness",
-                    "merchant_name": "Planet Fitness",
-                    "personal_finance_category": {"primary": "PERSONAL_CARE"},
+                    "name": "SoFi Auto Loan",
+                    "merchant_name": "SoFi Auto Loan",
+                    "personal_finance_category": {"primary": "LOAN_PAYMENTS"},
                     "pending": False,
                 },
-                # Existing manual bill Spotify (charges on 12/02 and 11/02; locked due date 12/28 must stay!)
+                # Existing manual bill City Electric (charges on 11/02 and 12/02; locked due date 12/28 must stay!)
                 {
-                    "transaction_id": "tx-spot-1",
+                    "transaction_id": "tx-elec-1",
                     "account_id": "acct-link-1",
-                    "amount": 11.99,
+                    "amount": 85.00,
                     "date": "2026-11-02",
-                    "name": "Spotify",
-                    "merchant_name": "Spotify",
-                    "personal_finance_category": {"primary": "ENTERTAINMENT"},
+                    "name": "City Electric",
+                    "merchant_name": "City Electric",
+                    "personal_finance_category": {"primary": "RENT_AND_UTILITIES"},
                     "pending": False,
                 },
                 {
-                    "transaction_id": "tx-spot-2",
+                    "transaction_id": "tx-elec-2",
                     "account_id": "acct-link-1",
-                    "amount": 11.99,
+                    "amount": 85.00,
                     "date": "2026-12-02",
-                    "name": "Spotify",
-                    "merchant_name": "Spotify",
-                    "personal_finance_category": {"primary": "ENTERTAINMENT"},
+                    "name": "City Electric",
+                    "merchant_name": "City Electric",
+                    "personal_finance_category": {"primary": "RENT_AND_UTILITIES"},
                     "pending": False,
                 },
-                # Irregular coffee spending -> must NOT be detected as recurring
+                # Repeated McDonald's (FOOD_AND_DRINK) -> must NOT be added to Bills on initial detection!
                 {
-                    "transaction_id": "tx-irreg-1",
+                    "transaction_id": "tx-mcd-1",
                     "account_id": "acct-link-1",
-                    "amount": 5.50,
-                    "date": "2026-12-02",
-                    "name": "Random Bistro",
-                    "merchant_name": "Random Bistro",
+                    "amount": 9.99,
+                    "date": "2026-12-01",
+                    "name": "McDonald's",
+                    "merchant_name": "McDonald's",
                     "personal_finance_category": {"primary": "FOOD_AND_DRINK"},
                     "pending": False,
                 },
                 {
-                    "transaction_id": "tx-irreg-2",
+                    "transaction_id": "tx-mcd-2",
                     "account_id": "acct-link-1",
-                    "amount": 42.00,
-                    "date": "2026-12-05",
-                    "name": "Random Bistro",
-                    "merchant_name": "Random Bistro",
+                    "amount": 9.99,
+                    "date": "2026-12-15",
+                    "name": "McDonald's",
+                    "merchant_name": "McDonald's",
                     "personal_finance_category": {"primary": "FOOD_AND_DRINK"},
                     "pending": False,
                 },
@@ -735,36 +734,36 @@ class TestTransactionBudgetAssignment(unittest.TestCase):
         mock_cipher.encrypt.side_effect = lambda tok: f"enc:{tok}"
         mock_cipher.decrypt.side_effect = lambda tok: tok.replace("enc:", "")
 
-        # Pre-seed tx-nflx-1 with user-chosen "Coffee" and tx-gym-1 with "__none__" (excluded)
+        # Pre-seed tx-rent-1 with user-chosen "Coffee" and tx-loan-1 with "__none__" (excluded)
         self.test_store.apply_transactions(
             self.user_a,
             added=[
                 {
-                    "transaction_id": "tx-nflx-1",
+                    "transaction_id": "tx-rent-1",
                     "account_id": "acct-link-1",
-                    "amount": 15.49,
+                    "amount": 1500.00,
                     "date": "2026-11-15",
-                    "name": "Netflix",
-                    "merchant_name": "Netflix",
-                    "personal_finance_category": {"primary": "ENTERTAINMENT"},
+                    "name": "Oakwood Apartments",
+                    "merchant_name": "Oakwood Apartments",
+                    "personal_finance_category": {"primary": "RENT_AND_UTILITIES"},
                     "pending": False,
                 },
                 {
-                    "transaction_id": "tx-gym-1",
+                    "transaction_id": "tx-loan-1",
                     "account_id": "acct-link-1",
-                    "amount": 25.00,
+                    "amount": 250.00,
                     "date": "2026-12-01",
-                    "name": "Planet Fitness",
-                    "merchant_name": "Planet Fitness",
-                    "personal_finance_category": {"primary": "PERSONAL_CARE"},
+                    "name": "SoFi Auto Loan",
+                    "merchant_name": "SoFi Auto Loan",
+                    "personal_finance_category": {"primary": "LOAN_PAYMENTS"},
                     "pending": False,
                 },
             ],
             modified=[],
             removed=[],
         )
-        self.test_store.set_transaction_budget_category(self.user_a, "tx-nflx-1", "Coffee")
-        self.test_store.set_transaction_budget_category(self.user_a, "tx-gym-1", "__none__")
+        self.test_store.set_transaction_budget_category(self.user_a, "tx-rent-1", "Coffee")
+        self.test_store.set_transaction_budget_category(self.user_a, "tx-loan-1", "__none__")
 
         with patch.object(app_module, "plaid_client", mock_client), patch.object(
             app_module, "plaid_cipher", mock_cipher
@@ -784,28 +783,30 @@ class TestTransactionBudgetAssignment(unittest.TestCase):
             self.assertEqual(payload["recurring"]["detected_count"], 3)
 
         # "Bills" budget was created automatically
-        budgets = storage.list_budgets(self.test_db, self.user_a)
+        budgets = storage.list_postgres_budgets(self.test_db, self.user_a)
         bills_budget = next((b for b in budgets if b["category"] == "Bills"), None)
         self.assertIsNotNone(bills_budget)
 
-        # Unassigned recurring transactions got tagged "Bills", while user overrides remained untouched!
-        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-nflx-1")["budget_category"], "Coffee")
-        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-nflx-2")["budget_category"], "Bills")
-        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-gym-1")["budget_category"], "__none__")
-        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-gym-2")["budget_category"], "Bills")
-        self.assertIsNone(self.test_store.get_transaction(self.user_a, "tx-irreg-1")["budget_category"])
+        # Unassigned Rent/Utilities & Loan Payments got tagged "Bills", user overrides stayed intact, McDonald's stayed untagged!
+        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-rent-1")["budget_category"], "Coffee")
+        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-rent-2")["budget_category"], "Bills")
+        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-loan-1")["budget_category"], "__none__")
+        self.assertEqual(self.test_store.get_transaction(self.user_a, "tx-loan-2")["budget_category"], "Bills")
+        self.assertIsNone(self.test_store.get_transaction(self.user_a, "tx-mcd-1")["budget_category"])
+        self.assertIsNone(self.test_store.get_transaction(self.user_a, "tx-mcd-2")["budget_category"])
 
-        # Bills appear in subscriptions with due_date = last paid date, except manual/locked Spotify stays 2026-12-28
+        # Bills appear in subscriptions (McDonald's does NOT), and manual/locked City Electric stays 2026-12-28
         subs = {s["name"]: s for s in storage.list_postgres_subscriptions(self.test_db, self.user_a)}
-        self.assertEqual(subs["Netflix"]["due_date"], "2026-12-15")
-        self.assertTrue(subs["Netflix"]["is_auto"])
-        self.assertEqual(subs["Planet Fitness"]["due_date"], "2026-12-15")
-        self.assertEqual(subs["Planet Fitness"]["frequency"], "biweekly")
-        self.assertEqual(subs["Spotify"]["due_date"], "2026-12-28")
+        self.assertNotIn("McDonald's", subs)
+        self.assertEqual(subs["Oakwood Apartments"]["due_date"], "2026-12-15")
+        self.assertTrue(subs["Oakwood Apartments"]["is_auto"])
+        self.assertEqual(subs["SoFi Auto Loan"]["due_date"], "2026-12-15")
+        self.assertEqual(subs["SoFi Auto Loan"]["frequency"], "biweekly")
+        self.assertEqual(subs["City Electric"]["due_date"], "2026-12-28")
 
-        # User edits Netflix due date (e.g. paid late, actually due 12/10) -> locks due_date
+        # User edits Oakwood Apartments due date -> locks due_date
         edit_resp = self.client.post(
-            f"/subscriptions/{subs['Netflix']['id']}/due-date",
+            f"/subscriptions/{subs['Oakwood Apartments']['id']}/due-date",
             data={"csrf_token": csrf, "due_date": "2026-12-10"},
             follow_redirects=True,
         )
@@ -815,17 +816,73 @@ class TestTransactionBudgetAssignment(unittest.TestCase):
         # Re-running recurring detection MUST NOT overwrite user-edited due_date (2026-12-10)
         app_module.sync_recurring_bills_and_budget(self.user_a, ensure_bills_budget=False)
         subs_after = {s["name"]: s for s in storage.list_postgres_subscriptions(self.test_db, self.user_a)}
-        self.assertEqual(subs_after["Netflix"]["due_date"], "2026-12-10")
-        self.assertTrue(subs_after["Netflix"]["due_date_locked"])
+        self.assertEqual(subs_after["Oakwood Apartments"]["due_date"], "2026-12-10")
+        self.assertTrue(subs_after["Oakwood Apartments"]["due_date_locked"])
 
-        # Removing an auto-detected bill keeps it dismissed on future syncs
-        self.client.post(
-            f"/subscriptions/remove/{subs['Planet Fitness']['id']}",
-            data={"csrf_token": csrf},
+    def test_bills_budget_appears_in_recurring_bills_auto_paid_unmark_and_remove_untags(self):
+        csrf = self._login(self.user_a)
+        storage.add_postgres_budget(self.test_db, self.user_a, "Bills", 500.0)
+
+        # User manually assigns a one-off / entertainment expense ("Netflix") to "Bills" on /accounts
+        self.test_store.apply_transactions(
+            self.user_a,
+            added=[
+                {
+                    "transaction_id": "tx-nflx-manual",
+                    "account_id": "acct-1",
+                    "amount": 15.49,
+                    "date": "2026-12-05",
+                    "name": "Netflix",
+                    "merchant_name": "Netflix",
+                    "personal_finance_category": {"primary": "ENTERTAINMENT"},
+                    "pending": False,
+                }
+            ],
+            modified=[],
+            removed=[],
         )
-        app_module.sync_recurring_bills_and_budget(self.user_a, ensure_bills_budget=False)
-        subs_final = {s["name"]: s for s in storage.list_postgres_subscriptions(self.test_db, self.user_a)}
-        self.assertNotIn("Planet Fitness", subs_final)
+        assign_resp = self.client.post(
+            "/transactions/tx-nflx-manual/budget",
+            json={"budget_category": "Bills"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        self.assertEqual(assign_resp.status_code, 200)
+
+        # /subscriptions shows Netflix, and because it's on the transactions list, auto-marks it Paid with a Paid tag!
+        subs_html = self.client.get("/subscriptions").get_data(as_text=True)
+        self.assertIn("Netflix", subs_html)
+        self.assertIn('<span class="reminder-status paid-status">Paid</span>', subs_html)
+        self.assertIn("Unmark Paid", subs_html)
+
+        subs = {s["name"]: s for s in storage.list_postgres_subscriptions(self.test_db, self.user_a)}
+        nflx_id = subs["Netflix"]["id"]
+
+        # Manually unmark paid -> Paid tag goes away and does NOT auto-re-mark on reload!
+        unmark_resp = self.client.post(
+            f"/subscriptions/{nflx_id}/unpaid",
+            data={"csrf_token": csrf, "due_date": "2026-12-05"},
+            follow_redirects=True,
+        )
+        self.assertEqual(unmark_resp.status_code, 200)
+        unmarked_html = unmark_resp.get_data(as_text=True)
+        self.assertIn("Bill unmarked as paid.", unmarked_html)
+        self.assertNotIn('<span class="reminder-status paid-status">Paid</span>', unmarked_html)
+        self.assertIn("Mark Paid", unmarked_html)
+
+        # Reloading /subscriptions keeps it unmarked (not overridden by auto-detection)
+        reload_html = self.client.get("/subscriptions").get_data(as_text=True)
+        self.assertNotIn('<span class="reminder-status paid-status">Paid</span>', reload_html)
+
+        # Clicking Remove on Netflix removes it from Recurring Bills AND removes the "Bills" tag from tx-nflx-manual!
+        rm_resp = self.client.post(
+            f"/subscriptions/remove/{nflx_id}",
+            data={"csrf_token": csrf},
+            follow_redirects=True,
+        )
+        self.assertEqual(rm_resp.status_code, 200)
+        self.assertIsNone(self.test_store.get_transaction(self.user_a, "tx-nflx-manual")["budget_category"])
+        subs_after_rm = storage.list_postgres_subscriptions(self.test_db, self.user_a)
+        self.assertNotIn("Netflix", {s["name"] for s in subs_after_rm})
 
 
 if __name__ == "__main__":

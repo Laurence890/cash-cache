@@ -555,6 +555,7 @@ def category_matches(budget_category, tx_category):
 # accounts (savings, CDs) or paying off a loan or credit card. A card payment
 # would also double-count the purchases already made on that card.
 NON_SPENDING_PREFIXES = ("TRANSFER", "LOAN_PAYMENTS", "INCOME", "PAYMENT")
+INITIAL_BILL_CATEGORY_PREFIXES = ("RENT_AND_UTILITIES", "LOAN_PAYMENTS")
 
 
 def is_spending_category(category):
@@ -562,11 +563,28 @@ def is_spending_category(category):
     return not cat.startswith(NON_SPENDING_PREFIXES)
 
 
+def is_initial_bill_category(category):
+    """True for categories eligible for initial automatic bill detection (Rent & Utilities, Loan Payments)."""
+    cat = str(category or "").upper().replace(", ", "_").replace(" ", "_")
+    return cat.startswith(INITIAL_BILL_CATEGORY_PREFIXES)
+
+
 def is_expense(t):
     """A posted purchase: money out (Plaid amount > 0) that isn't a transfer,
     a debt payment or income."""
     return (not t.get("pending") and float(t["amount"]) > 0
             and is_spending_category(t.get("category")))
+
+
+def is_budgetable_transaction(t):
+    """True when a transaction can appear in / be assigned to a budget (posted money out
+    that is either a spending category, a loan/rent bill category, or explicitly tagged to a budget)."""
+    if t.get("pending") or float(t["amount"]) <= 0:
+        return False
+    assigned = t.get("budget_category")
+    if assigned and assigned != EXCLUDED_BUDGET_VALUE:
+        return True
+    return is_spending_category(t.get("category")) or is_initial_bill_category(t.get("category"))
 
 
 EXCLUDED_BUDGET_VALUE = "__none__"
@@ -596,7 +614,7 @@ TX_TYPE_FILTER_KEYS = {key for key, _ in TX_TYPE_FILTERS}
 
 def matching_budgets(t, budgets):
     """Return budget category names that transaction `t` counts toward."""
-    if not is_expense(t):
+    if not is_budgetable_transaction(t):
         return []
     return [
         b["category"] for b in budgets
@@ -607,7 +625,7 @@ def matching_budgets(t, budgets):
 def transaction_matches_type(t, type_key):
     """Check whether transaction `t` matches a transaction type filter key."""
     if type_key == "expense":
-        return is_expense(t)
+        return is_budgetable_transaction(t)
     if type_key == "income":
         return float(t["amount"]) < 0 or (
             not t.get("pending") and not is_spending_category(t.get("category"))
@@ -760,16 +778,17 @@ def _infer_bill_category(name, plaid_category):
 
 
 def detect_recurring_expenses(transactions):
-    """Detect recurring expenses across months or within the same month.
+    """Detect recurring bill expenses across months or within the same month.
 
-    Groups posted expense transactions by normalized merchant/source, checks for a
-    repeating weekly (6-8d), biweekly (13-16d), or monthly (26-35d) cadence and
-    consistent charge amounts, and returns one summary dict per recurring source
-    with `due_date` set to the most recent date paid.
+    Initial detection only considers bill categories such as Rent & Utilities and
+    Loan Payments so everyday discretionary spending (e.g. fast food) is not
+    added automatically as a recurring bill.
     """
     grouped = defaultdict(list)
     for t in transactions:
-        if not is_expense(t):
+        if t.get("pending") or float(t["amount"]) <= 0:
+            continue
+        if not is_initial_bill_category(t.get("category")):
             continue
         source_key = _normalize_source(t.get("merchant_name") or t.get("name"))
         if not source_key:
@@ -829,9 +848,12 @@ def detect_recurring_expenses(transactions):
 
 def spending_in_month(transactions, month, category=None):
     """Posted expenses in a YYYY-MM month, optionally only one budget category."""
+    if category is None:
+        return round(sum(float(t["amount"]) for t in transactions
+                         if is_expense(t) and str(t["date"]).startswith(month)), 2)
     return round(sum(float(t["amount"]) for t in transactions
-                     if is_expense(t) and str(t["date"]).startswith(month)
-                     and (category is None or transaction_matches_budget(t, category))), 2)
+                     if is_budgetable_transaction(t) and str(t["date"]).startswith(month)
+                     and transaction_matches_budget(t, category)), 2)
 
 
 def compare_months(transactions, today):

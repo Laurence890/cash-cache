@@ -589,6 +589,12 @@ h2.summary-label, p.summary-value { margin: 0; }
 .goal-add-form label { margin: 0; width: 100%; }
 .goal-add-form input { flex: 1; min-width: 100px; }
 .budget-category-card .bank-disconnect { margin-top: auto; }
+.budget-edit-details { margin: 8px 0 4px; }
+.budget-edit-toggle { display: inline-block; list-style: none; }
+.budget-edit-toggle::-webkit-details-marker { display: none; }
+.budget-edit-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 10px; border-radius: 8px; background: #FBFAFD; border: 1px solid var(--line); }
+.budget-edit-form label { margin: 4px 0 2px; }
+.budget-edit-form .budget-button { margin-top: 6px; padding: 7px 12px; font-size: 13px; }
 
 /* ---- Social ------------------------------------------------------------- */
 .social-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
