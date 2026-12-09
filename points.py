@@ -5,6 +5,7 @@ pays out twice. Self-reported actions (savings goals, bills) also have a
 monthly cap, so points can't be farmed by adding fake goals or bills.
 """
 from datetime import timedelta
+from decimal import Decimal
 
 import plaid_service as plaid
 
@@ -40,24 +41,46 @@ def record_sync_day(db, user, today):
     return awarded
 
 
+def record_sync_day_postgres(db, user, today):
+    """record_sync_day, stored in Supabase (public.sync_days / point_awards)."""
+    db.execute("INSERT INTO public.sync_days (user_key, day) VALUES (%s, %s) "
+               "ON CONFLICT (user_key, day) DO NOTHING", (user, today))
+    days = db.one("SELECT count(*) AS n FROM public.sync_days WHERE user_key = %s", (user,))["n"]
+    awarded = False
+    for block in range(STREAK_DAYS, days + 1, STREAK_DAYS):
+        awarded |= award_postgres(db, user, "streak", f"{block}-days", today)
+    return awarded
+
+
 def previous_month(today):
     return (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
 
 
-def check_budget(db, user, budgets, transactions, today):
-    """+150 if last month's bank spending stayed within the total budget.
-    Needs a budget and bank data for that month, so there's something to judge."""
-    limit = sum(b["amount_limit"] for b in budgets)
+def budget_month_earned(budgets, transactions, today):
+    """Last month (YYYY-MM) if its bank spending stayed within the total budget,
+    else None. Needs a budget and bank data for that month, so there's
+    something to judge."""
+    limit = sum(float(b["amount_limit"]) for b in budgets)
     if limit <= 0:
-        return False
+        return None
     month = previous_month(today)
     in_month = [t for t in transactions if str(t["date"]).startswith(month)]
     if not in_month:
-        return False
+        return None
     spent = sum(float(t["amount"]) for t in in_month if plaid.is_expense(t))
-    if spent <= limit:
-        return award_postgres(db, user, "budget", month, today)
-    return False
+    return month if spent <= limit else None
+
+
+def check_budget(db, user, budgets, transactions, today):
+    """+150 if last month's bank spending stayed within the total budget."""
+    month = budget_month_earned(budgets, transactions, today)
+    return award(db, user, "budget", month, today) if month else False
+
+
+def check_budget_postgres(db, user, budgets, transactions, today):
+    """check_budget, with the points stored in Supabase."""
+    month = budget_month_earned(budgets, transactions, today)
+    return award_postgres(db, user, "budget", month, today) if month else False
 
 def award_postgres(db, user, rule, period, today):
     """Award points using Supabase PostgreSQL."""
@@ -192,3 +215,96 @@ def leaderboard_postgres(db, user, friends):
         )
 
     return rows
+
+def record_sync_day_postgres(db, user, today):
+    """Award 100 points for every 7 unique bank sync days."""
+
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+
+            cur.execute(
+                """
+                SELECT pg_advisory_xact_lock(
+                    hashtextextended(%s, 0)
+                )
+                """,
+                (f"sync-days:{user}",)
+            )
+
+            cur.execute(
+                """
+                INSERT INTO public.sync_days (user_key, day)
+                VALUES (%s, %s)
+                ON CONFLICT (user_key, day) DO NOTHING
+                """,
+                (user, today)
+            )
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM public.sync_days
+                WHERE user_key = %s
+                """,
+                (user,)
+            )
+
+            days = cur.fetchone()["n"]
+
+            awarded = False
+
+            for block in range(
+                STREAK_DAYS,
+                days + 1,
+                STREAK_DAYS
+            ):
+                awarded |= award_postgres_cursor(
+                    cur,
+                    user,
+                    "streak",
+                    f"{block}-days",
+                    today
+                )
+
+            return awarded
+
+def check_budget_postgres(db, user, budgets, transactions, today):
+    """Award 150 points for staying within last month's budget."""
+
+    limit = sum(
+        (Decimal(str(b["amount_limit"])) for b in budgets),
+        Decimal("0")
+    )
+
+    if limit <= 0:
+        return False
+
+    month = previous_month(today)
+
+    in_month = [
+        t for t in transactions
+        if str(t["date"]).startswith(month)
+    ]
+
+    if not in_month:
+        return False
+
+    spent = sum(
+        (
+            Decimal(str(t["amount"]))
+            for t in in_month
+            if plaid.is_expense(t)
+        ),
+        Decimal("0")
+    )
+
+    if spent <= limit:
+        return award_postgres(
+            db,
+            user,
+            "budget",
+            month,
+            today
+        )
+
+    return False

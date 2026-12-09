@@ -4,4 +4,4 @@ supabase
 python-dotenv
 httpx
 cryptography
-Psycopg2
+psycopg[binary]

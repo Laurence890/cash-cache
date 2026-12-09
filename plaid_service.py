@@ -6,15 +6,14 @@ ALLOWED_ENDPOINTS, so the app cannot pay, transfer or cancel anything.
 Pieces
   PlaidClient   talks to the Plaid REST API (class diagram: PlaidAPI)
   TokenCipher   encrypts access tokens before they are stored (Jira KAN-3)
-  PlaidStore    local database tables plaid_items / plaid_accounts / plaid_transactions
+  PlaidStore    Supabase tables plaid_items / plaid_accounts / plaid_transactions
   link_bank, sync_user, disconnect_item   the three phases of the diagram
 """
 import logging
 import os
-import re
-import uuid
-from collections import Counter, OrderedDict, defaultdict
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -193,61 +192,58 @@ class TokenCipher:
 
 
 # ======================================================================
-# PlaidStore (PostgreSQL database; see storage.py for the tables)
+# PlaidStore (Supabase Postgres; see supabase/migrations/*_plaid_tables.sql)
 # ======================================================================
 
+def _plain(row):
+    """Postgres hands back Decimal, date and datetime; the rest of the app (and
+    jsonify) expects floats and ISO strings, like the old SQLite rows."""
+    for key, value in row.items():
+        if isinstance(value, Decimal):
+            row[key] = float(value)
+        elif isinstance(value, (date, datetime)):
+            row[key] = value.isoformat()
+    return row
+
+
 class PlaidStore:
-    """Bank data for each user. Only the Flask server reads this database, and
-    access tokens are stored encrypted (TokenCipher)."""
+    """Bank data for each user, in the Supabase tables plaid_items,
+    plaid_accounts and plaid_transactions. Only the Flask server reads them
+    (over DATABASE_URL), and access tokens are stored encrypted (TokenCipher).
+    `user` is the Supabase auth UUID (session["user_id"])."""
 
     def __init__(self, db):
-        self.db = db
+        self.db = db  # storage.PostgresDatabase
 
     # ---- items (one per bank login) -------------------------------------
     def save_item(self, user, item_id, access_token_enc, institution_id, institution_name):
         self.db.execute(
             "INSERT INTO public.plaid_items (item_id, user_key, access_token_enc, institution_id, "
-            "institution_name, cursor, updated_at) VALUES (%s, %s, %s, %s, %s, NULL, %s) "
-            "ON CONFLICT (item_id) DO UPDATE SET user_key = EXCLUDED.user_key, "
-            "access_token_enc = EXCLUDED.access_token_enc, institution_id = EXCLUDED.institution_id, "
-            "institution_name = EXCLUDED.institution_name, cursor = NULL, updated_at = EXCLUDED.updated_at",
-            (item_id, user, access_token_enc, institution_id, institution_name, now_iso()))
+            "institution_name, cursor, updated_at) VALUES (%s, %s, %s, %s, %s, NULL, now()) "
+            "ON CONFLICT (item_id) DO UPDATE SET user_key = excluded.user_key, "
+            "access_token_enc = excluded.access_token_enc, institution_id = excluded.institution_id, "
+            "institution_name = excluded.institution_name, cursor = NULL, updated_at = now()",
+            (item_id, user, access_token_enc, institution_id, institution_name))
 
     def get_items(self, user):
-        return self.db.query(
-            "SELECT * FROM public.plaid_items WHERE user_key = %s ORDER BY updated_at",
-            (user,),
-        )
+        rows = self.db.query("SELECT * FROM public.plaid_items WHERE user_key = %s "
+                             "ORDER BY updated_at", (user,))
+        return [_plain(r) for r in rows]
 
     def get_item(self, user, item_id):
-        return self.db.one(
-            "SELECT * FROM public.plaid_items WHERE user_key = %s AND item_id = %s",
-            (user, item_id),
-        )
+        row = self.db.one("SELECT * FROM public.plaid_items WHERE user_key = %s AND item_id = %s",
+                          (user, item_id))
+        return _plain(row) if row else None
 
     def set_cursor(self, item_id, cursor):
-        self.db.execute(
-            "UPDATE public.plaid_items SET cursor = %s, updated_at = %s WHERE item_id = %s",
-            (cursor, now_iso(), item_id),
-        )
+        self.db.execute("UPDATE public.plaid_items SET cursor = %s, updated_at = now() "
+                        "WHERE item_id = %s", (cursor, item_id))
 
     def delete_item(self, user, item_id):
-        """Deletes the item with its accounts and transactions (SRS 12.2.4)."""
-        with self.db.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM public.plaid_transactions WHERE user_key = %s AND account_id IN "
-                    "(SELECT account_id FROM public.plaid_accounts WHERE item_id = %s AND user_key = %s)",
-                    (user, item_id, user),
-                )
-                cur.execute(
-                    "DELETE FROM public.plaid_accounts WHERE item_id = %s AND user_key = %s",
-                    (item_id, user),
-                )
-                cur.execute(
-                    "DELETE FROM public.plaid_items WHERE item_id = %s AND user_key = %s",
-                    (item_id, user),
-                )
+        """Deletes the item; its accounts and transactions go with it through
+        ON DELETE CASCADE (SRS 12.2.4)."""
+        self.db.execute("DELETE FROM public.plaid_items WHERE item_id = %s AND user_key = %s",
+                        (item_id, user))
 
     # ---- accounts ------------------------------------------------------
     def upsert_accounts(self, user, item_id, institution_name, accounts, updated):
@@ -261,27 +257,21 @@ class PlaidStore:
         ) for a in accounts]
         if rows:
             self.db.executemany(
-                "INSERT INTO public.plaid_accounts (account_id, item_id, user_key, institution_name, name, mask, "
-                "type, subtype, balance_current, balance_available, iso_currency_code, last_updated) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (account_id) DO UPDATE SET "
-                "item_id = EXCLUDED.item_id, user_key = EXCLUDED.user_key, "
-                "institution_name = EXCLUDED.institution_name, name = EXCLUDED.name, mask = EXCLUDED.mask, "
-                "type = EXCLUDED.type, subtype = EXCLUDED.subtype, "
-                "balance_current = EXCLUDED.balance_current, balance_available = EXCLUDED.balance_available, "
-                "iso_currency_code = EXCLUDED.iso_currency_code, last_updated = EXCLUDED.last_updated",
+                "INSERT INTO public.plaid_accounts (account_id, item_id, user_key, institution_name, "
+                "name, mask, type, subtype, balance_current, balance_available, iso_currency_code, "
+                "last_updated) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (account_id) DO UPDATE SET "
+                "item_id = excluded.item_id, user_key = excluded.user_key, "
+                "institution_name = excluded.institution_name, name = excluded.name, mask = excluded.mask, "
+                "type = excluded.type, subtype = excluded.subtype, "
+                "balance_current = excluded.balance_current, balance_available = excluded.balance_available, "
+                "iso_currency_code = excluded.iso_currency_code, last_updated = excluded.last_updated",
                 rows)
 
     def get_accounts(self, user):
-        rows = self.db.query(
-            "SELECT * FROM public.plaid_accounts WHERE user_key = %s ORDER BY institution_name, name",
-            (user,),
-        )
-        for row in rows:
-            if row.get("balance_current") is not None:
-                row["balance_current"] = float(row["balance_current"])
-            if row.get("balance_available") is not None:
-                row["balance_available"] = float(row["balance_available"])
-        return rows
+        rows = self.db.query("SELECT * FROM public.plaid_accounts WHERE user_key = %s "
+                             "ORDER BY institution_name, name", (user,))
+        return [_plain(r) for r in rows]
 
     # ---- transactions --------------------------------------------------
     def apply_transactions(self, user, added, modified, removed):
@@ -303,17 +293,17 @@ class PlaidStore:
             ((t.get("personal_finance_category") or {}).get("primary")
              or ", ".join(t.get("category") or []) or None),
             bool(t.get("pending")), t.get("pending_transaction_id"),
-        ) for t in tx_list]
+        ) for t in list(added) + list(modified)]
         if rows:
             self.db.executemany(
-                "INSERT INTO public.plaid_transactions (transaction_id, account_id, user_key, amount, date, name, "
-                "merchant_name, category, pending, pending_transaction_id) "
+                "INSERT INTO public.plaid_transactions (transaction_id, account_id, user_key, amount, "
+                "date, name, merchant_name, category, pending, pending_transaction_id) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (transaction_id) DO UPDATE SET "
-                "account_id = EXCLUDED.account_id, amount = EXCLUDED.amount, date = EXCLUDED.date, "
-                "name = EXCLUDED.name, merchant_name = EXCLUDED.merchant_name, "
-                "category = EXCLUDED.category, pending = EXCLUDED.pending, "
-                "pending_transaction_id = EXCLUDED.pending_transaction_id "
-                "WHERE public.plaid_transactions.user_key = EXCLUDED.user_key",
+                "account_id = excluded.account_id, amount = excluded.amount, date = excluded.date, "
+                "name = excluded.name, merchant_name = excluded.merchant_name, "
+                "category = excluded.category, pending = excluded.pending, "
+                "pending_transaction_id = excluded.pending_transaction_id "
+                "WHERE plaid_transactions.user_key = excluded.user_key",
                 rows)
             carry_rows = [
                 (inherited[t["pending_transaction_id"]], user, t["transaction_id"])
@@ -327,89 +317,17 @@ class PlaidStore:
                     carry_rows)
         ids = [(user, r["transaction_id"]) for r in removed if r.get("transaction_id")]
         if ids:
-            self.db.executemany(
-                "DELETE FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s",
-                ids,
-            )
-
-    def _normalize_tx(self, row):
-        row["amount"] = float(row["amount"])
-        row["pending"] = bool(row["pending"])
-        row["is_manual"] = row.get("account_id") == "manual"
-        return row
-
-    def get_transaction(self, user, transaction_id):
-        row = self.db.one(
-            "SELECT * FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s",
-            (user, transaction_id),
-        )
-        return self._normalize_tx(row) if row is not None else None
-
-    def set_transaction_budget_category(self, user, transaction_id, budget_category):
-        """Assign or clear (None) a user-chosen budget category on a transaction."""
-        _, count = self.db.execute(
-            "UPDATE public.plaid_transactions SET budget_category = %s "
-            "WHERE user_key = %s AND transaction_id = %s",
-            (budget_category, user, transaction_id),
-        )
-        return count > 0
-
-    def set_transactions_budget_category(self, user, transaction_ids, budget_category):
-        """Assign or clear a budget category across multiple user-owned transactions."""
-        ids = [str(tx_id) for tx_id in transaction_ids if tx_id]
-        if not ids:
-            return 0
-        placeholders = ",".join("%s" for _ in ids)
-        _, count = self.db.execute(
-            f"UPDATE public.plaid_transactions SET budget_category = %s "
-            f"WHERE user_key = %s AND transaction_id IN ({placeholders})",
-            (budget_category, user, *ids),
-        )
-        return count
-
-    def assign_untagged_transactions_budget(self, user, transaction_ids, budget_category):
-        """Set budget_category only on transactions where budget_category IS NULL.
-        Never overrides user-selected budgets or explicit exclusions ('__none__').
-        """
-        ids = [str(tx_id) for tx_id in transaction_ids if tx_id]
-        if not ids:
-            return 0
-        placeholders = ",".join("%s" for _ in ids)
-        _, count = self.db.execute(
-            f"UPDATE public.plaid_transactions SET budget_category = %s "
-            f"WHERE user_key = %s AND transaction_id IN ({placeholders}) "
-            f"AND budget_category IS NULL",
-            (budget_category, user, *ids),
-        )
-        return count
-
-    def add_manual_transaction(self, user, amount, tx_date, name, category=None, budget_category=None):
-        """Insert a user-entered cash/manual expense mirroring Plaid's schema."""
-        tx_id = f"manual-{uuid.uuid4().hex}"
-        self.db.execute(
-            "INSERT INTO public.plaid_transactions (transaction_id, account_id, user_key, amount, date, "
-            "name, merchant_name, category, budget_category, pending, pending_transaction_id) "
-            "VALUES (%s, 'manual', %s, %s, %s, %s, %s, %s, %s, FALSE, NULL)",
-            (tx_id, user, round(float(amount), 2), tx_date, name, name, category, budget_category),
-        )
-        return tx_id
-
-    def delete_manual_transaction(self, user, transaction_id):
-        """Delete a user-entered manual/cash transaction (never deletes synced Plaid items)."""
-        _, count = self.db.execute(
-            "DELETE FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s AND account_id = 'manual'",
-            (user, transaction_id),
-        )
-        return count > 0
+            self.db.executemany("DELETE FROM public.plaid_transactions "
+                                "WHERE user_key = %s AND transaction_id = %s", ids)
 
     def get_transactions(self, user, limit=None):
-        sql = "SELECT * FROM public.plaid_transactions WHERE user_key = %s ORDER BY date DESC, transaction_id"
+        sql = ("SELECT * FROM public.plaid_transactions WHERE user_key = %s "
+               "ORDER BY date DESC, transaction_id")
         params = (user,)
         if limit:
             sql += " LIMIT %s"
             params = (user, int(limit))
-        rows = self.db.query(sql, params)
-        return [self._normalize_tx(row) for row in rows]
+        return [_plain(r) for r in self.db.query(sql, params)]
 
 
 # ======================================================================
