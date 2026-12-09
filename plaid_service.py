@@ -11,7 +11,9 @@ Pieces
 """
 import logging
 import os
-from collections import OrderedDict
+import re
+import uuid
+from collections import Counter, OrderedDict, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -203,6 +205,11 @@ def _plain(row):
             row[key] = float(value)
         elif isinstance(value, (date, datetime)):
             row[key] = value.isoformat()
+    if "pending" in row:
+        row["pending"] = bool(row["pending"])
+    if "account_id" in row:
+        acct = str(row.get("account_id") or "")
+        row["is_manual"] = acct == "manual" or acct.startswith("manual:")
     return row
 
 
@@ -227,6 +234,7 @@ class PlaidStore:
 
     def get_items(self, user):
         rows = self.db.query("SELECT * FROM public.plaid_items WHERE user_key = %s "
+                             "AND item_id NOT LIKE 'manual-item:%%' "
                              "ORDER BY updated_at", (user,))
         return [_plain(r) for r in rows]
 
@@ -240,10 +248,24 @@ class PlaidStore:
                         "WHERE item_id = %s", (cursor, item_id))
 
     def delete_item(self, user, item_id):
-        """Deletes the item; its accounts and transactions go with it through
-        ON DELETE CASCADE (SRS 12.2.4)."""
-        self.db.execute("DELETE FROM public.plaid_items WHERE item_id = %s AND user_key = %s",
-                        (item_id, user))
+        """Deletes the item with its accounts and transactions (SRS 12.2.4).
+        Manual/cash transactions belong to 'manual-item:<user>' so they are never removed.
+        """
+        with self.db.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM public.plaid_transactions WHERE user_key = %s AND account_id IN "
+                    "(SELECT account_id FROM public.plaid_accounts WHERE item_id = %s AND user_key = %s)",
+                    (user, item_id, user),
+                )
+                cur.execute(
+                    "DELETE FROM public.plaid_accounts WHERE item_id = %s AND user_key = %s",
+                    (item_id, user),
+                )
+                cur.execute(
+                    "DELETE FROM public.plaid_items WHERE item_id = %s AND user_key = %s",
+                    (item_id, user),
+                )
 
     # ---- accounts ------------------------------------------------------
     def upsert_accounts(self, user, item_id, institution_name, accounts, updated):
@@ -270,6 +292,7 @@ class PlaidStore:
 
     def get_accounts(self, user):
         rows = self.db.query("SELECT * FROM public.plaid_accounts WHERE user_key = %s "
+                             "AND account_id NOT LIKE 'manual:%%' "
                              "ORDER BY institution_name, name", (user,))
         return [_plain(r) for r in rows]
 
@@ -328,6 +351,92 @@ class PlaidStore:
             sql += " LIMIT %s"
             params = (user, int(limit))
         return [_plain(r) for r in self.db.query(sql, params)]
+
+    def get_transaction(self, user, transaction_id):
+        row = self.db.one(
+            "SELECT * FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s",
+            (user, transaction_id),
+        )
+        return _plain(row) if row is not None else None
+
+    def set_transaction_budget_category(self, user, transaction_id, budget_category):
+        """Assign or clear (None) a user-chosen budget category on a transaction."""
+        _, count = self.db.execute(
+            "UPDATE public.plaid_transactions SET budget_category = %s "
+            "WHERE user_key = %s AND transaction_id = %s",
+            (budget_category, user, transaction_id),
+        )
+        return count > 0
+
+    def set_transactions_budget_category(self, user, transaction_ids, budget_category):
+        """Assign or clear a budget category across multiple user-owned transactions."""
+        ids = [str(tx_id) for tx_id in transaction_ids if tx_id]
+        if not ids:
+            return 0
+        placeholders = ",".join("%s" for _ in ids)
+        _, count = self.db.execute(
+            f"UPDATE public.plaid_transactions SET budget_category = %s "
+            f"WHERE user_key = %s AND transaction_id IN ({placeholders})",
+            (budget_category, user, *ids),
+        )
+        return count
+
+    def assign_untagged_transactions_budget(self, user, transaction_ids, budget_category):
+        """Set budget_category only on transactions where budget_category IS NULL.
+        Never overrides user-selected budgets or explicit exclusions ('__none__').
+        """
+        ids = [str(tx_id) for tx_id in transaction_ids if tx_id]
+        if not ids:
+            return 0
+        placeholders = ",".join("%s" for _ in ids)
+        _, count = self.db.execute(
+            f"UPDATE public.plaid_transactions SET budget_category = %s "
+            f"WHERE user_key = %s AND transaction_id IN ({placeholders}) "
+            f"AND budget_category IS NULL",
+            (budget_category, user, *ids),
+        )
+        return count
+
+    def _ensure_manual_account(self, user):
+        """Ensure a hidden manual item/account row exists so manual expenses satisfy
+        the plaid_transactions.account_id foreign key in Supabase."""
+        item_id = f"manual-item:{user}"
+        account_id = f"manual:{user}"
+        self.db.execute(
+            "INSERT INTO public.plaid_items (item_id, user_key, access_token_enc, "
+            "institution_name, updated_at) VALUES (%s, %s, 'manual', 'Cash / Manual', %s) "
+            "ON CONFLICT (item_id) DO NOTHING",
+            (item_id, user, now_iso()),
+        )
+        self.db.execute(
+            "INSERT INTO public.plaid_accounts (account_id, item_id, user_key, "
+            "institution_name, name, type, subtype) "
+            "VALUES (%s, %s, %s, 'Cash / Manual', 'Cash / Manual', 'depository', 'cash') "
+            "ON CONFLICT (account_id) DO NOTHING",
+            (account_id, item_id, user),
+        )
+        return account_id
+
+    def add_manual_transaction(self, user, amount, tx_date, name, category=None, budget_category=None):
+        """Insert a user-entered cash/manual expense mirroring Plaid's schema."""
+        account_id = self._ensure_manual_account(user)
+        tx_id = f"manual-{uuid.uuid4().hex}"
+        self.db.execute(
+            "INSERT INTO public.plaid_transactions (transaction_id, account_id, user_key, amount, date, "
+            "name, merchant_name, category, budget_category, pending, pending_transaction_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, NULL)",
+            (tx_id, account_id, user, round(float(amount), 2), tx_date, name, name, category, budget_category),
+        )
+        return tx_id
+
+    def delete_manual_transaction(self, user, transaction_id):
+        """Delete a user-entered manual/cash transaction (never deletes synced Plaid items)."""
+        _, count = self.db.execute(
+            "DELETE FROM public.plaid_transactions WHERE user_key = %s AND transaction_id = %s "
+            "AND (account_id = 'manual' OR account_id LIKE 'manual:%%')",
+            (user, transaction_id),
+        )
+        return count > 0
 
 
 # ======================================================================

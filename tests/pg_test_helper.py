@@ -18,16 +18,43 @@ def install_missing_optional_deps():
             mod.load_dotenv = lambda *a, **kw: False
             sys.modules["dotenv"] = mod
 
-    if "supabase" not in sys.modules:
+    needs_supabase = "supabase" not in sys.modules
+    if not needs_supabase:
+        if not hasattr(sys.modules["supabase"], "create_client"):
+            needs_supabase = True
+    else:
         try:
             import supabase  # noqa: F401
+            if not hasattr(supabase, "create_client"):
+                needs_supabase = True
         except ImportError:
-            supa = types.ModuleType("supabase")
-            supa.create_client = MagicMock()
-            supa_client = types.ModuleType("supabase.client")
-            supa_client.ClientOptions = MagicMock()
-            sys.modules["supabase"] = supa
-            sys.modules["supabase.client"] = supa_client
+            needs_supabase = True
+
+    if needs_supabase:
+        supa = types.ModuleType("supabase")
+        supa.create_client = MagicMock()
+        supa_client = types.ModuleType("supabase.client")
+        supa_client.ClientOptions = MagicMock()
+        sys.modules["supabase"] = supa
+        sys.modules["supabase.client"] = supa_client
+
+    if "supabase_auth" not in sys.modules:
+        try:
+            import supabase_auth.errors  # noqa: F401
+        except ImportError:
+            sa = types.ModuleType("supabase_auth")
+            sa_err = types.ModuleType("supabase_auth.errors")
+
+            class AuthApiError(Exception):
+                def __init__(self, message="", status=400, code=""):
+                    super().__init__(message)
+                    self.message = message
+                    self.status = status
+                    self.code = code
+
+            sa_err.AuthApiError = AuthApiError
+            sys.modules["supabase_auth"] = sa
+            sys.modules["supabase_auth.errors"] = sa_err
 
     if "psycopg" not in sys.modules:
         try:
@@ -35,9 +62,13 @@ def install_missing_optional_deps():
         except ImportError:
             psy = types.ModuleType("psycopg")
             psy.connect = MagicMock()
+            psy_errors = types.ModuleType("psycopg.errors")
+            psy_errors.UniqueViolation = sqlite3.IntegrityError
+            psy.errors = psy_errors
             psy_rows = types.ModuleType("psycopg.rows")
             psy_rows.dict_row = object()
             sys.modules["psycopg"] = psy
+            sys.modules["psycopg.errors"] = psy_errors
             sys.modules["psycopg.rows"] = psy_rows
 
     if "httpx" not in sys.modules:
@@ -269,6 +300,11 @@ class FakePostgresDatabase:
     def __init__(self):
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function(
+            "now",
+            0,
+            lambda: datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        )
         self._conn.execute("ATTACH DATABASE ':memory:' AS public")
         self._conn.executescript(FAKE_PG_SCHEMA)
         self._schema_ready = True

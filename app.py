@@ -58,10 +58,10 @@ if not os.environ.get("FLASK_SECRET_KEY"):
 # Database (Supabase PostgreSQL, see storage.py) and Plaid. Plaid pieces are
 # None until their env vars are set, and the app runs without them (TC-09.0.4).
 # ---------------------------------------------------------------------------
-db = storage.Database.from_env()               # CASHCACHE_DB
-plaid_client = plaid.PlaidClient.from_env()   # PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV
-plaid_cipher = plaid.TokenCipher.from_env()   # PLAID_TOKEN_KEY
-postgres_db = storage.PostgresDatabase.from_env() #postgres database connection
+postgres_db = storage.PostgresDatabase.from_env()  # DATABASE_URL
+db = postgres_db                                   # alias for Postgres callers
+plaid_client = plaid.PlaidClient.from_env()        # PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV
+plaid_cipher = plaid.TokenCipher.from_env()        # PLAID_TOKEN_KEY
 plaid_store = plaid.PlaidStore(postgres_db)
 
 def plaid_ready():
@@ -541,7 +541,7 @@ def sync_recurring_bills_and_budget(user, ensure_bills_budget=True):
 
     for item in detected:
         storage.upsert_auto_recurring_bill(
-            db,
+            postgres_db,
             user,
             source_key=item["source_key"],
             name=item["name"],
@@ -551,7 +551,7 @@ def sync_recurring_bills_and_budget(user, ensure_bills_budget=True):
             frequency=item["frequency"],
         )
 
-    budgets = storage.list_budgets(db, user)
+    budgets = storage.list_postgres_budgets(postgres_db, user)
     bills_budget = next((b for b in budgets if b["category"].lower() == "bills"), None)
     bills_budget_created = False
     bills_name = None
@@ -561,7 +561,7 @@ def sync_recurring_bills_and_budget(user, ensure_bills_budget=True):
             sum(item["cost"] * BILL_FREQUENCY_MULTIPLIER.get(item["frequency"], 1) for item in detected),
             2,
         )
-        storage.add_budget(db, user, "Bills", max(monthly_total, 1.0))
+        storage.add_postgres_budget(postgres_db, user, "Bills", max(monthly_total, 1.0))
         bills_name = "Bills"
         bills_budget_created = True
     elif bills_budget is not None:
@@ -708,7 +708,7 @@ def update_bill_due_date(sub_id):
     if due is None:
         flash("Enter a valid due date.")
         return redirect(url_for("subscriptions"))
-    if not storage.update_postgres_subscription_due_date(db, user, sub_id, due.isoformat()):
+    if not storage.update_postgres_subscription_due_date(postgres_db, user, sub_id, due.isoformat()):
         return "Bill not found.", 404
     flash("Due date updated.")
     return redirect(url_for("subscriptions"))
@@ -1309,7 +1309,7 @@ def _suggestion_items(user, reference_tx, budget_category):
 def accounts():
     user = current_user_key()
     bank = load_bank_data(sync=True)
-    budgets = storage.list_budgets(db, user)
+    budgets = storage.list_postgres_budgets(postgres_db, user)
     for t in bank["transactions"]:
         t["is_expense"] = plaid.is_expense(t)
         t["matched_budgets"] = plaid.matching_budgets(t, budgets)
@@ -1403,7 +1403,7 @@ def add_manual_transaction():
 
     assigned_budget = None
     if not error and raw_budget:
-        budgets = storage.list_budgets(db, user)
+        budgets = storage.list_postgres_budgets(postgres_db, user)
         matched = next((b for b in budgets if b["category"].lower() == raw_budget.lower()), None)
         if matched is None:
             error = "Selected budget category was not found."
@@ -1488,7 +1488,7 @@ def assign_transaction_budget(transaction_id):
             flash(msg)
             return redirect(url_for("accounts"))
 
-        budgets = storage.list_budgets(db, user)
+        budgets = storage.list_postgres_budgets(postgres_db, user)
         matched = next(
             (b for b in budgets if b["category"].lower() == budget_category.lower()),
             None,
@@ -1511,7 +1511,7 @@ def assign_transaction_budget(transaction_id):
 
     if request.is_json:
         session.pop("budget_suggestions", None)
-        user_budgets = storage.list_budgets(db, user)
+        user_budgets = storage.list_postgres_budgets(postgres_db, user)
         tx_after = dict(tx, budget_category=assigned)
         return jsonify(
             ok=True,
@@ -1550,7 +1550,7 @@ def bulk_assign_transaction_budget():
         budget_category = request.form.get("budget_category", "").strip()
         raw_ids = request.form.getlist("transaction_ids")
 
-    budgets = storage.list_budgets(db, user)
+    budgets = storage.list_postgres_budgets(postgres_db, user)
     matched = next(
         (b for b in budgets if b["category"].lower() == budget_category.lower()),
         None,

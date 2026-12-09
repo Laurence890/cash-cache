@@ -113,7 +113,7 @@ class TestBudgetingAndGoalsPostgres(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 302)
 
-        goals = storage.list_goals(self.test_db, self.user_1)
+        goals = storage.list_postgres_goals(self.test_db, self.user_1)
         self.assertEqual(len(goals), 1)
         goal_id = goals[0]["id"]
 
@@ -124,7 +124,7 @@ class TestBudgetingAndGoalsPostgres(unittest.TestCase):
         )
         self.assertEqual(add_resp.status_code, 302)
 
-        goal = storage.get_goal(self.test_db, self.user_1, goal_id)
+        goal = storage.list_postgres_goals(self.test_db, self.user_1)[0]
         self.assertAlmostEqual(goal["saved"], 300.00)
         self.assertEqual(goal["completed_on"], "2026-12-07")
         self.assertEqual(points.total_points_postgres(self.test_db, self.user_1), 200)

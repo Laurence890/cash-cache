@@ -550,13 +550,28 @@ def add_postgres_budget(db, user, category, limit, spent=0.0):
 
 
 def remove_postgres_budget_at(db, user, index):
-    """Removes the budget at this position in list_postgres_budgets."""
+    """Removes the budget at this position in list_postgres_budgets and clears
+    any manual budget_category assignments pointing to that budget."""
     rows = list_postgres_budgets(db, user)
     if 0 <= index < len(rows):
-        db.execute("DELETE FROM public.budgets WHERE id = %s AND user_key = %s",
-                   (rows[index]["id"], user))
+        target = rows[index]
+        with db.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM public.budgets WHERE id = %s AND user_key = %s",
+                    (target["id"], user),
+                )
+                cur.execute(
+                    "UPDATE public.plaid_transactions SET budget_category = NULL "
+                    "WHERE user_key = %s AND LOWER(budget_category) = LOWER(%s)",
+                    (user, target["category"]),
+                )
         return True
     return False
+
+
+def remove_budget_at(db, user, index):
+    return remove_postgres_budget_at(db, user, index)
 
 
 # ======================================================================
@@ -672,57 +687,6 @@ def delete_postgres_goal(db, user, goal_id):
 # ======================================================================
 # Users & Friends (Supabase PostgreSQL)
 # ======================================================================
-
-def friendship(db, a, b):
-    """The row between a and b in either direction, or None."""
-    return db.one("SELECT * FROM friendships WHERE (requester = ? AND addressee = ?) "
-                  "OR (requester = ? AND addressee = ?)", (a, b, b, a))
-
-
-def send_friend_request(db, user, other):
-    """Returns 'sent', 'accepted' (they had already asked you), 'exists' or 'self'."""
-    row = friendship(db, user, other)
-    if row:
-        if row["status"] == "pending" and row["requester"] == other:
-            accept_friend_request(db, user, other)
-            return "accepted"
-        return "exists"
-    db.execute("INSERT INTO friendships (requester, addressee, status, created_at) "
-               "VALUES (?, ?, 'pending', ?)", (user, other, now_iso()))
-    return "sent"
-
-
-def accept_friend_request(db, user, requester):
-    _, count = db.execute("UPDATE friendships SET status = 'accepted' "
-                          "WHERE requester = ? AND addressee = ? AND status = 'pending'", (requester, user))
-    return count > 0
-
-
-def remove_friendship(db, user, other):
-    """Declines a request, cancels one you sent, or removes a friend."""
-    _, count = db.execute("DELETE FROM friendships WHERE (requester = ? AND addressee = ?) "
-                          "OR (requester = ? AND addressee = ?)", (user, other, other, user))
-    return count > 0
-
-
-def friends_of(db, user):
-    rows = db.query("SELECT CASE WHEN requester = ? THEN addressee ELSE requester END AS username "
-                    "FROM friendships WHERE status = 'accepted' AND (requester = ? OR addressee = ?) "
-                    "ORDER BY username", (user, user, user))
-    return [r["username"] for r in rows]
-
-
-def incoming_requests(db, user):
-    return [r["requester"] for r in db.query(
-        "SELECT requester FROM friendships WHERE addressee = ? AND status = 'pending' ORDER BY created_at",
-        (user,))]
-
-
-def outgoing_requests(db, user):
-    return [r["addressee"] for r in db.query(
-        "SELECT addressee FROM friendships WHERE requester = ? AND status = 'pending' ORDER BY created_at",
-        (user,))]
-
 
 # ---- Friends in Supabase (public.friendships, keyed by profile id) ----
 

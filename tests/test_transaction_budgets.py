@@ -298,7 +298,8 @@ class TestTransactionBudgetAssignment(unittest.TestCase):
 
             tx = self.test_store.get_transaction(self.user_a, tx_id)
             self.assertIsNotNone(tx)
-            self.assertEqual(tx["account_id"], "manual")
+            self.assertEqual(tx["account_id"], f"manual:{self.user_a}")
+            self.assertTrue(tx["is_manual"])
             self.assertEqual(tx["merchant_name"], "Cash Espresso")
             self.assertEqual(tx["category"], "FOOD_AND_DRINK")
             self.assertEqual(tx["budget_category"], "Coffee")
