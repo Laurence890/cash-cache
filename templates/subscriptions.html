@@ -66,12 +66,13 @@
                 <div class="sub-info">
                     <h3>
                         {{ subscription.name }}
+                        {% if subscription.is_paid %}<span class="reminder-status paid-status">Paid</span>{% endif %}
                         {% if subscription.is_auto %}<span class="tx-manual">Auto-detected</span>{% endif %}
                     </h3>
                     <span class="bank-muted">
                         Due {{ subscription.due_date|nice_date }}
                         {% if subscription.frequency == "weekly" %}· Weekly{% elif subscription.frequency == "biweekly" %}· Bi-weekly{% endif %}
-                        {% if subscription.is_auto and not subscription.due_date_locked %}· Last paid date{% endif %}
+                        {% if subscription.is_paid and subscription.paid_on %}· Paid {{ subscription.paid_on|nice_date }}{% if subscription.paid_auto %} (from transactions){% endif %}{% elif subscription.is_auto and not subscription.due_date_locked %}· Last paid date{% endif %}
                     </span>
                     <form method="POST" action="{{ url_for('update_bill_due_date', sub_id=subscription.id) }}" class="sub-due-form">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -83,11 +84,19 @@
                     {{ money(subscription.cost) }}/{% if subscription.frequency == "weekly" %}week{% elif subscription.frequency == "biweekly" %}2 wks{% else %}month{% endif %}
                 </strong>
                 <div class="sub-actions">
+                    {% if subscription.is_paid %}
+                    <form method="POST" action="{{ url_for('unmark_bill_paid', sub_id=subscription.id) }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="due_date" value="{{ subscription.paid_due_date }}">
+                        <button type="submit" class="tx-unassign-btn">Unmark Paid</button>
+                    </form>
+                    {% else %}
                     <form method="POST" action="{{ url_for('mark_bill_paid', sub_id=subscription.id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="due_date" value="{{ subscription.due_date }}">
                         <button type="submit" class="add-subscription-button"><i data-lucide="check"></i>Mark Paid</button>
                     </form>
+                    {% endif %}
                     <form method="POST"
                           action="{{ url_for('remove_subscription', subscription_id=subscription.id) }}"
                           onsubmit='return confirm({{ ("Remove " ~ subscription.name ~ "?")|tojson }});'>

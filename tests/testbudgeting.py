@@ -146,6 +146,56 @@ class TestBudgetingAndGoalsPostgres(unittest.TestCase):
         self.assertEqual(del_own.status_code, 302)
         self.assertEqual(len(storage.list_goals(self.test_db, self.user_1)), 0)
 
+    def test_edit_budget_name_and_amount_updates_transaction_tags(self):
+        csrf = self._login(self.user_1)
+        storage.add_postgres_budget(self.test_db, self.user_1, "Coffee", 50.00)
+        storage.add_postgres_budget(self.test_db, self.user_1, "Food", 300.00)
+        storage.add_postgres_budget(self.test_db, self.user_2, "Coffee", 100.00)
+
+        budgets = storage.list_postgres_budgets(self.test_db, self.user_1)
+        coffee_id = next(b["id"] for b in budgets if b["category"] == "Coffee")
+
+        tx_id = self.test_store.add_manual_transaction(
+            self.user_1, 6.50, "2026-12-07", "Matcha Latte", category="FOOD_AND_DRINK", budget_category="Coffee"
+        )
+
+        # Duplicate name ("food") rejected
+        dup_resp = self.client.post(
+            f"/budgeting/edit/{coffee_id}",
+            data={"csrf_token": csrf, "category": "food", "limit": "80.00"},
+            follow_redirects=True,
+        )
+        self.assertIn("You already have a budget called food.", dup_resp.get_data(as_text=True))
+
+        # Invalid limit rejected
+        self.client.post(
+            f"/budgeting/edit/{coffee_id}",
+            data={"csrf_token": csrf, "category": "Cafe", "limit": "-10"},
+        )
+        still_coffee = next(b for b in storage.list_postgres_budgets(self.test_db, self.user_1) if b["id"] == coffee_id)
+        self.assertEqual(still_coffee["category"], "Coffee")
+
+        # Valid edit updates name, limit, and any transaction tags pointing to old name
+        ok_resp = self.client.post(
+            f"/budgeting/edit/{coffee_id}",
+            data={"csrf_token": csrf, "category": "Cafe & Tea", "limit": "75.00"},
+            follow_redirects=True,
+        )
+        self.assertEqual(ok_resp.status_code, 200)
+        html = ok_resp.get_data(as_text=True)
+        self.assertIn("Cafe &amp; Tea", html)
+        self.assertIn("Budget: $75.00", html)
+        self.assertIn("Spent: $6.50", html)
+        self.assertEqual(self.test_store.get_transaction(self.user_1, tx_id)["budget_category"], "Cafe & Tea")
+
+        # User 2 cannot edit User 1's budget
+        csrf2 = self._login(self.user_2, csrf="csrf-2")
+        cross_resp = self.client.post(
+            f"/budgeting/edit/{coffee_id}",
+            data={"csrf_token": csrf2, "category": "Hacked", "limit": "999.00"},
+        )
+        self.assertEqual(cross_resp.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()
